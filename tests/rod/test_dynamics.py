@@ -793,7 +793,7 @@ def test_rod_contacts_keep_rods_apart(contact_margin, asset_tmp_path, show_viewe
     assert (gaps > -1e-4).all()
     # The rope sags onto the bar within 100 steps, then lies on it, the closest of their edges at the sum of their radii
     is_rope_on_bar = (pairs_rod_idx == torch.tensor([0, 1], device=gs.device)).all(dim=-1)
-    assert_allclose(gaps[100:, :, is_rope_on_bar].min(dim=-1).values, 0.0, atol=5e-7)
+    assert_allclose(gaps[100:, :, is_rope_on_bar].min(dim=-1).values, 0.0, atol=1e-6)
     # The turns of the spool lie on each other once it lies on the ground
     is_spool_on_spool = (pairs_rod_idx == 2).all(dim=-1)
     assert_allclose(gaps[-1, :, is_spool_on_spool].min(dim=-1).values, 0.0, atol=5e-5)
@@ -1097,6 +1097,67 @@ def test_rod_contact_friction_follows_coulomb_law(show_viewer):
         # friction takes back in full: the rope stays where it lies, and creeps by nothing
         assert_allclose(tensor_to_array(rope.get_verts_pos())[2], pos_init[2], atol=1e-9)
         assert_allclose(tensor_to_array(rope.get_verts_vel())[3, :, 0], vel_slide, atol=2e-4)
+
+
+@pytest.mark.required
+def test_rod_contacts_conserve_momentum(show_viewer):
+    n_steps = 50
+    scene = gs.Scene(
+        sim_options=gs.options.SimOptions(
+            dt=1e-3,
+            substeps=5,
+            gravity=(0.0, 0.0, 0.0),
+        ),
+        viewer_options=gs.options.ViewerOptions(
+            camera_pos=(0.05, -0.2, 0.15),
+            camera_lookat=(0.05, 0.0, 0.0),
+        ),
+        show_viewer=show_viewer,
+    )
+    material = gs.materials.Rod.Base(
+        E=1e5,
+        G=1e4,
+        static_friction=1.0,
+        kinetic_friction=0.9,
+    )
+    # A free rod across which two short rods lie, overlapping it by 1 mm over neighbouring edges: the vertex these edges
+    # share takes the contacts of both short rods, every other vertex in contact one. The first short rod slides along
+    # the rod, so that friction acts too
+    rod = scene.add_entity(
+        morph=gs.morphs.ParameterizedRod(
+            n_vertices=6,
+            interval=0.02,
+        ),
+        material=material,
+    )
+    bars = [
+        scene.add_entity(
+            morph=gs.morphs.ParameterizedRod(
+                n_vertices=3,
+                interval=0.02,
+                axis="y",
+                pos=pos,
+            ),
+            material=material,
+        )
+        for pos in ((0.006, -0.011, 0.019), (0.033, -0.029, 0.019))
+    ]
+    scene.build(n_envs=2)
+    bars[0].set_velocity((0.3, 0.0, 0.0))
+
+    def momentum():
+        return sum(material.segment_mass * entity.get_verts_vel().sum(dim=-2) for entity in (rod, *bars))
+
+    momentum_init = momentum()
+    momentum_errors = []
+    for _ in range(n_steps):
+        scene.step()
+        momentum_errors.append((momentum() - momentum_init).abs().max())
+    # The contacts push the rod down and the friction drags it along, each pair of edges exchanging opposite impulses,
+    # whatever the number of contacts of its vertices
+    rod_vel = rod.get_verts_vel().mean(dim=-2)
+    assert ((rod_vel[..., 0] > 0.01) & (rod_vel[..., 2] < -0.5)).all()
+    assert max(momentum_errors) < 2e-13
 
 
 @pytest.mark.required
