@@ -2651,6 +2651,93 @@ def test_rod_rests_on_supported_rigid_link(show_viewer):
 
 
 @pytest.mark.required
+def test_rod_substep_velocity_is_displacement_over_last_substep(show_viewer):
+    radius, substep_dt, n_steps = 0.005, 2e-4, 1500
+    # One substep per step, so that the displacement over the last substep is the one over the step, read between them
+    scene = gs.Scene(
+        sim_options=gs.options.SimOptions(
+            dt=substep_dt,
+            substeps=1,
+        ),
+        viewer_options=gs.options.ViewerOptions(
+            camera_pos=(0.3, -0.6, 0.4),
+            camera_lookat=(0.0, 0.0, 0.1),
+        ),
+        show_viewer=show_viewer,
+    )
+    scene.add_entity(
+        morph=gs.morphs.Plane(),
+    )
+    # A rod lying on a free beam on the ground, and a fixed rod crossing above its middle vertex, their capsules
+    # overlapping by 1 mm, so that the contact of the two rods presses that vertex into the beam at every substep
+    scene.add_entity(
+        morph=gs.morphs.Box(
+            pos=(0.0, 0.0, 0.005),
+            size=(0.3, 0.01, 0.01),
+        ),
+        material=gs.materials.Rigid(
+            rho=1.0 / (0.3 * 0.01 * 0.01),
+            needs_coup=True,
+        ),
+    )
+    rod_pressed = scene.add_entity(
+        morph=gs.morphs.ParameterizedRod(
+            n_vertices=10,
+            interval=0.02,
+            pos=(-0.09, 0.0, 0.01 + radius),
+        ),
+        material=gs.materials.Rod.Base(
+            segment_mass=0.005,
+            segment_radius=radius,
+        ),
+    )
+    scene.add_entity(
+        morph=gs.morphs.ParameterizedRod(
+            n_vertices=3,
+            interval=0.02,
+            axis="y",
+            pos=(0.01, -0.02, 0.01 + 3.0 * radius - 1e-3),
+            fixed=True,
+        ),
+        material=gs.materials.Rod.Base(
+            segment_radius=radius,
+        ),
+    )
+    # Above them, a rod falling freely
+    rod_falling = scene.add_entity(
+        morph=gs.morphs.ParameterizedRod(
+            n_vertices=10,
+            interval=0.02,
+            pos=(-0.09, 0.0, 0.5),
+        ),
+        material=gs.materials.Rod.Base(
+            segment_mass=0.005,
+            segment_radius=radius,
+        ),
+    )
+    rods = (rod_pressed, rod_falling)
+    scene.build()
+    # The vertices placed by the build, a setter or a reset have not moved over any substep since
+    for rod in rods:
+        assert_equal(rod.get_verts_substep_vel(), 0.0)
+    for _ in range(n_steps):
+        rods_pos_prev = [rod.get_verts_pos() for rod in rods]
+        scene.step()
+        for rod, pos_prev in zip(rods, rods_pos_prev):
+            assert_equal(rod.get_verts_substep_vel(), (rod.get_verts_pos() - pos_prev) / substep_dt)
+    # The pressed rod rests, its middle vertex keeping the velocity of the press into the beam while the moves of the
+    # rod alone out of the beam hold it in place (see 'RodSolver.get_verts_substep_vel'): the velocity it moves at is
+    # zero, to the rounding of the positions over a substep
+    assert np.linalg.norm(tensor_to_array(rod_pressed.get_verts_vel())[5]) > 2e-3
+    assert_allclose(rod_pressed.get_verts_substep_vel(), 0.0, atol=1e-4)
+    rod_falling.set_position((0.0, 0.0, 0.5))
+    assert_equal(rod_falling.get_verts_substep_vel(), 0.0)
+    scene.reset()
+    for rod in rods:
+        assert_equal(rod.get_verts_substep_vel(), 0.0)
+
+
+@pytest.mark.required
 @pytest.mark.parametrize("two_pad_gripper", [5.0, 9.0], indirect=True)
 def test_rod_rigid_friction_holds_rod_between_tilted_pads(two_pad_gripper, request, show_viewer):
     # The squeeze of a Franka hand

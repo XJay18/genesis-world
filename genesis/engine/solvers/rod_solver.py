@@ -198,7 +198,9 @@ class RodVertsState(Data, kind=DataKind.STATE, shape=(ROD_VERTS, ENVS)):
     is_constrained: qd.Tensor = field(bool)
     link_idx: qd.Tensor = field(int)
     target_pos: qd.Tensor = field((float, 3), grad=True)
-    # The position at the start of the substep, from which the velocity and the reference frames are updated
+    # The position at the start of the substep, from which the velocity and the reference frames are updated. Between
+    # two steps, it holds the position at the start of the last substep, or the position of a vertex placed since by
+    # the build, a setter or a restore of the state (see 'RodSolver.get_verts_substep_vel')
     pos_prev: qd.Tensor = field((float, 3), kind=DataKind.SCRATCH, grad=True)
     dp_inextensibility: qd.Tensor = field((float, 3), kind=DataKind.SCRATCH, grad=True)
     dp_contact: qd.Tensor = field((float, 3), kind=DataKind.SCRATCH, grad=True, labels=ROD_CONTACTS)
@@ -1776,7 +1778,9 @@ def kernel_set_rod_verts_vector(
                 rod_state.rigid_anchors.n_anchors[i_v, i_b] = 0
             for j in qd.static(range(3)):
                 if qd.static(is_pos):
+                    # A vertex placed has not moved over any substep since (see 'RodSolver.get_verts_substep_vel')
                     rod_state.verts.pos[i_v, i_b][j] = values[i_b_, i_v_, j]
+                    rod_state.verts.pos_prev[i_v, i_b][j] = values[i_b_, i_v_, j]
                 else:
                     # A vertex that does not move keeps its zero velocity
                     rod_state.verts.vel[i_v, i_b][j] = qd.select(
@@ -1807,6 +1811,17 @@ def kernel_commit_rod_frames(envs_idx: qd.types.ndarray(), rod_state: RodState):
         i_b = envs_idx[i_b_]
         rod_state.edges.d1_ref[i_e, i_b] = rod_state.edges.d1_ref_next[i_e, i_b]
         rod_state.edges.d2_ref[i_e, i_b] = rod_state.edges.d2_ref_next[i_e, i_b]
+
+
+@qd.kernel(fastcache=True)
+def kernel_place_rod_verts_pos_prev(envs_idx: qd.types.ndarray(), rod_state: RodState):
+    """Take the current positions of the vertices as those at the start of the last substep, which no substep moved
+    them from since (see 'RodSolver.get_verts_substep_vel')."""
+    for i_v, i_b_ in qd.ndrange(
+        rod_state.verts.pos.shape[0], envs_idx.shape[0], axes=qd.static(eoa(rod_state.verts.pos))
+    ):
+        i_b = envs_idx[i_b_]
+        rod_state.verts.pos_prev[i_v, i_b] = rod_state.verts.pos[i_v, i_b]
 
 
 @qd.kernel(fastcache=True)
@@ -2205,6 +2220,7 @@ class RodSolver(GravityMixin, TimeBasedMixin, Solver):
             (info.hinges.rest_length, hinges_rest_length, gs.tc_float),
             (info.hinges.rest_twist, np.concatenate(hinges_rest_twist), gs.tc_float),
             (state.verts.pos, verts_pos, gs.tc_float),
+            (state.verts.pos_prev, verts_pos, gs.tc_float),
             (state.verts.is_fixed, np.concatenate(verts_is_fixed), gs.tc_bool),
             (state.verts.link_idx, np.full(self.n_verts, -1), gs.tc_int),
             (state.edges.d1_ref, edges_d1, gs.tc_float),
@@ -2305,6 +2321,16 @@ class RodSolver(GravityMixin, TimeBasedMixin, Solver):
         if self._requires_grad:
             qd_zero_grad(self.rod_state)
 
+    def load_checkpoint(self, checkpoint, *, boundary_only=False, envs_idx=None):
+        super().load_checkpoint(checkpoint, boundary_only=boundary_only, envs_idx=envs_idx)
+        # The restored vertices have not moved over any substep since, which the replay of a step overwrites at once
+        # (see 'get_verts_substep_vel')
+        if self.is_active:
+            # The kernel reads the positions once the restore wrote them (see 'fill_data')
+            if gs.use_zerocopy.is_supported and gs.backend == gs.metal:
+                torch.mps.synchronize()
+            kernel_place_rod_verts_pos_prev(self._sim.sanitize_envs_idx(envs_idx), self.rod_state)
+
     # ------------------------------------------------------------------------------------
     # --------------------------------------- io -----------------------------------------
     # ------------------------------------------------------------------------------------
@@ -2369,6 +2395,25 @@ class RodSolver(GravityMixin, TimeBasedMixin, Solver):
     def get_verts_vel(self, verts_idx=None, envs_idx=None):
         """Get the velocity of some vertices of the rods, in m/s (see 'set_verts_pos')."""
         tensor = self._read_data(self.rod_state.verts.vel, envs_idx, verts_idx, copy=True)
+        return tensor[0] if self.n_envs == 0 else tensor
+
+    def get_verts_substep_vel(self, verts_idx=None, envs_idx=None):
+        """
+        Get the velocity at which some vertices of the rods moved over the last substep, in m/s: their displacement over
+        that substep divided by its duration (see 'set_verts_pos' for the arguments).
+
+        It differs from the velocity the dynamics keep ('get_verts_vel') where a rigid geom holds a vertex. The moves of
+        the rod alone out of the rigid geoms and back to where its contacts stick change no velocity, so that a vertex
+        pressed into a geom at every substep, by the rod-rod contacts or the rest of its rod, keeps the velocity of the
+        press while these moves hold it in place (the phantom velocity, L9 of DLO-Solver's KNOWN-LIMITATIONS). The
+        velocity read here is then about zero. It also gives the motion of a constrained vertex following its target,
+        whose kept velocity is zero. A vertex placed by the build, 'set_verts_pos' or a restore of the state has not
+        moved over any substep since, and reads zero until the next step.
+
+        It is differentiable, from the positions at the end of the step and at the start of its last substep.
+        """
+        pos, pos_prev = self._read_data((self.rod_state.verts.pos, self.rod_state.verts.pos_prev), envs_idx, verts_idx)
+        tensor = (pos - pos_prev) / self._substep_dt
         return tensor[0] if self.n_envs == 0 else tensor
 
     def get_edges_theta(self, edges_idx=None, envs_idx=None):
