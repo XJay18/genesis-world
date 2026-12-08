@@ -222,6 +222,24 @@ class RodEntity(Entity):
         return self._solver.get_verts_vel(verts_idx, envs_idx)
 
     @gs.assert_built
+    def get_verts_substep_vel(self, verts_idx_local=None, envs_idx=None):
+        """
+        Get the velocity at which some vertices moved over the last substep: their displacement over it divided by its
+        duration (see 'get_verts_pos').
+
+        It differs from 'get_verts_vel' where a rigid geom holds a vertex that the rest of the rod presses into it at
+        every substep, the vertex keeping the velocity of the press while it stays in place. See
+        'RodSolver.get_verts_substep_vel'.
+
+        Returns
+        -------
+        vels : torch.Tensor, shape ([M,] N, 3)
+            The velocity of each vertex over the last substep, in m/s.
+        """
+        verts_idx = self._get_global_idx(verts_idx_local, self.n_verts, self._v_start, unsafe=True)
+        return self._solver.get_verts_substep_vel(verts_idx, envs_idx)
+
+    @gs.assert_built
     def set_edges_theta(self, theta, edges_idx_local=None, envs_idx=None):
         """
         Set the twist angle of the material frame of some edges about their tangent, in radians.

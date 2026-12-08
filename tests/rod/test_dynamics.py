@@ -2240,45 +2240,62 @@ def test_rod_rigid_pad_rims_turn_rod_into_grip(two_pad_gripper, show_viewer):
             coup_friction=0.5,
         ),
     )
-    # A rod held at its ends crossing the pads at a yaw about its middle vertex, the edges of which are longer than the
-    # pads are wide: the rims of each pad meet the edges on both sides of the middle vertex before the faces meet it
+    # A rod crossing the pads at a yaw about its middle vertex, the edges of which are longer than the pads are wide: the
+    # rims of each pad meet the edges on both sides of the middle vertex before the faces meet it. Its ends are free, so
+    # that it turns into the grip without stretching
     rod = scene.add_entity(
         morph=gs.morphs.ParameterizedRod(
-            n_vertices=7,
+            n_vertices=3,
             interval=interval,
-            pos=(-3 * interval, 0.0, 0.3),
+            pos=(-interval, 0.0, 0.3),
         ),
         material=gs.materials.Rod.Base(
             segment_mass=0.005,
             segment_radius=radius,
         ),
     )
+    pad_half_size = np.array(
+        [float(x) for x in ET.fromstring(two_pad_gripper).find("worldbody/body/body/geom").get("size").split()]
+    )
     scene.build(n_envs=2)
-    verts_offset = interval * (np.arange(7) - 3)[:, None] * np.array([math.cos(yaw), math.sin(yaw), 0.0])
+    verts_offset = interval * (np.arange(3) - 1)[:, None] * np.array([math.cos(yaw), math.sin(yaw), 0.0])
     rod.set_position(np.array([0.0, 0.0, 0.3]) + verts_offset)
-    rod.set_verts_fixed(True, verts_idx_local=[0, 6])
     pads_dof = [gripper.get_joint(name).dofs_idx_local[0] for name in ("left_close", "right_close")]
     lift_dof = gripper.get_joint("lift").dofs_idx_local
     gripper.set_dofs_kp([4000.0, 4000.0, 1e4], [*pads_dof, *lift_dof])
     gripper.set_dofs_kv([40.0, 40.0, 150.0], [*pads_dof, *lift_dof])
     gripper.set_dofs_force_range([-max_force, -max_force], [max_force, max_force], pads_dof)
     pads = [gripper.get_link(name) for name in ("left_pad", "right_pad")]
-    held_offset, held_yaw = [], []
+    t = np.linspace(0.0, 1.0, 101)[:, None]
+    held_closure, held_offset, held_yaw, held_penetration = [], [], [], []
     for i_step in range(n_close_steps + n_hold_steps):
         gripper.control_dofs_position([0.015, 0.015, 0.0], [*pads_dof, *lift_dof])
         scene.step()
         if i_step >= n_close_steps:
             verts_pos = tensor_to_array(rod.get_verts_pos())
             pads_center = 0.5 * (tensor_to_array(pads[0].get_pos()) + tensor_to_array(pads[1].get_pos()))
-            held_offset.append(verts_pos[:, 3] - pads_center)
-            held_dir = verts_pos[:, 4] - verts_pos[:, 2]
+            held_closure.append(tensor_to_array(gripper.get_dofs_position(pads_dof).sum(dim=-1)))
+            held_offset.append(verts_pos[:, 1] - pads_center)
+            held_dir = verts_pos[:, 2] - verts_pos[:, 0]
             held_yaw.append(np.arctan2(held_dir[:, 1], held_dir[:, 0]))
-    # The rims turn the rod through the free vertices next to the middle vertex, which the pads squeeze, until both faces
-    # press the middle vertex: the pads close to less than the diameter of the rod. The scene is symmetric about the
-    # vertical axis through the middle vertex, which the grip keeps at the centre of the pads
-    assert (yaw - np.array(held_yaw)).min() > 5e-2
-    assert (0.03 - gripper.get_dofs_position(pads_dof).sum(dim=-1) < 2.0 * radius).all()
-    assert np.linalg.norm(np.array(held_offset), axis=-1).max() < 2e-10
+            # The depth of the capsule of the rod in each pad, along its axis
+            axis_pos = verts_pos[:, :-1, None] + t * (verts_pos[:, 1:, None] - verts_pos[:, :-1, None])
+            for pad in pads:
+                axis_pos_pad = gu.inv_transform_by_trans_quat(
+                    axis_pos,
+                    tensor_to_array(pad.get_pos())[:, None, None],
+                    tensor_to_array(pad.get_quat())[:, None, None],
+                )
+                excess = np.abs(axis_pos_pad) - pad_half_size
+                signed_dist = np.linalg.norm(np.maximum(excess, 0.0), axis=-1) + np.minimum(excess.max(axis=-1), 0.0)
+                held_penetration.append(radius - signed_dist.min(axis=(1, 2)))
+    # The rims turn the rod until both faces press the middle vertex: the force-limited pads settle on the rod, the
+    # capsule of which they penetrate no deeper than the contacts leave under the squeeze. The scene is symmetric about
+    # the vertical axis through the middle vertex, which the grip keeps at the centre of the pads
+    assert np.abs(np.array(held_yaw)).max() < 2e-2
+    assert np.ptp(np.array(held_closure), axis=0).max() < 1e-9
+    assert np.array(held_penetration).max() < 5e-4
+    assert np.linalg.norm(np.array(held_offset), axis=-1).max() < 5e-8
 
 
 @pytest.mark.required
@@ -2631,6 +2648,93 @@ def test_rod_rests_on_supported_rigid_link(show_viewer):
     # the fall of a substep between them
     assert_allclose(rod_flush.get_verts_vel(), 0.0, atol=2e-5)
     assert_allclose(rod_flush.get_verts_pos()[..., 2], radius, atol=5e-9)
+
+
+@pytest.mark.required
+def test_rod_substep_velocity_is_displacement_over_last_substep(show_viewer):
+    radius, substep_dt, n_steps = 0.005, 2e-4, 1500
+    # One substep per step, so that the displacement over the last substep is the one over the step, read between them
+    scene = gs.Scene(
+        sim_options=gs.options.SimOptions(
+            dt=substep_dt,
+            substeps=1,
+        ),
+        viewer_options=gs.options.ViewerOptions(
+            camera_pos=(0.3, -0.6, 0.4),
+            camera_lookat=(0.0, 0.0, 0.1),
+        ),
+        show_viewer=show_viewer,
+    )
+    scene.add_entity(
+        morph=gs.morphs.Plane(),
+    )
+    # A rod lying on a free beam on the ground, and a fixed rod crossing above its middle vertex, their capsules
+    # overlapping by 1 mm, so that the contact of the two rods presses that vertex into the beam at every substep
+    scene.add_entity(
+        morph=gs.morphs.Box(
+            pos=(0.0, 0.0, 0.005),
+            size=(0.3, 0.01, 0.01),
+        ),
+        material=gs.materials.Rigid(
+            rho=1.0 / (0.3 * 0.01 * 0.01),
+            needs_coup=True,
+        ),
+    )
+    rod_pressed = scene.add_entity(
+        morph=gs.morphs.ParameterizedRod(
+            n_vertices=10,
+            interval=0.02,
+            pos=(-0.09, 0.0, 0.01 + radius),
+        ),
+        material=gs.materials.Rod.Base(
+            segment_mass=0.005,
+            segment_radius=radius,
+        ),
+    )
+    scene.add_entity(
+        morph=gs.morphs.ParameterizedRod(
+            n_vertices=3,
+            interval=0.02,
+            axis="y",
+            pos=(0.01, -0.02, 0.01 + 3.0 * radius - 1e-3),
+            fixed=True,
+        ),
+        material=gs.materials.Rod.Base(
+            segment_radius=radius,
+        ),
+    )
+    # Above them, a rod falling freely
+    rod_falling = scene.add_entity(
+        morph=gs.morphs.ParameterizedRod(
+            n_vertices=10,
+            interval=0.02,
+            pos=(-0.09, 0.0, 0.5),
+        ),
+        material=gs.materials.Rod.Base(
+            segment_mass=0.005,
+            segment_radius=radius,
+        ),
+    )
+    rods = (rod_pressed, rod_falling)
+    scene.build()
+    # The vertices placed by the build, a setter or a reset have not moved over any substep since
+    for rod in rods:
+        assert_equal(rod.get_verts_substep_vel(), 0.0)
+    for _ in range(n_steps):
+        rods_pos_prev = [rod.get_verts_pos() for rod in rods]
+        scene.step()
+        for rod, pos_prev in zip(rods, rods_pos_prev):
+            assert_equal(rod.get_verts_substep_vel(), (rod.get_verts_pos() - pos_prev) / substep_dt)
+    # The pressed rod rests, its middle vertex keeping the velocity of the press into the beam while the moves of the
+    # rod alone out of the beam hold it in place (see 'RodSolver.get_verts_substep_vel'): the velocity it moves at is
+    # zero, to the rounding of the positions over a substep
+    assert np.linalg.norm(tensor_to_array(rod_pressed.get_verts_vel())[5]) > 2e-3
+    assert_allclose(rod_pressed.get_verts_substep_vel(), 0.0, atol=1e-4)
+    rod_falling.set_position((0.0, 0.0, 0.5))
+    assert_equal(rod_falling.get_verts_substep_vel(), 0.0)
+    scene.reset()
+    for rod in rods:
+        assert_equal(rod.get_verts_substep_vel(), 0.0)
 
 
 @pytest.mark.required

@@ -259,6 +259,84 @@ def test_initial_state_and_stiffness_grad_matches_fd(case, backend, two_pad_grip
 
 @pytest.mark.required
 @pytest.mark.parametrize("backend", [gs.cpu, gs.gpu])
+def test_rod_substep_velocity_grad_matches_fd(backend, show_viewer):
+    n_verts, n_steps = 10, 2
+    scene = gs.Scene(
+        sim_options=gs.options.SimOptions(
+            dt=1e-3,
+            substeps=5,
+            requires_grad=True,
+        ),
+        viewer_options=gs.options.ViewerOptions(
+            camera_pos=(0.3, -0.4, 0.4),
+            camera_lookat=(0.0, 0.0, 0.2),
+        ),
+        show_viewer=show_viewer,
+    )
+    # A rod sliding on a fixed box, starting 1 mm inside it, which the moves of the rod alone out of the box take back
+    # over the substeps without changing its velocity
+    scene.add_entity(
+        morph=gs.morphs.Box(
+            pos=(0.0, 0.0, 0.2),
+            size=(0.4, 0.1, 0.02),
+            fixed=True,
+        ),
+        material=gs.materials.Rigid(
+            needs_coup=True,
+            coup_friction=0.3,
+        ),
+    )
+    rod = scene.add_entity(
+        morph=gs.morphs.ParameterizedRod(
+            n_vertices=n_verts,
+            interval=0.01,
+            pos=(-0.045, 0.0, 0.214),
+        ),
+        material=gs.materials.Rod.Base(
+            segment_mass=0.02,
+            segment_radius=0.005,
+        ),
+    )
+    scene.build()
+
+    rng = np.random.default_rng(0)
+    weights = torch.tensor(rng.standard_normal((n_verts, 3)), dtype=gs.tc_float, device=gs.device)
+    inputs = dict(
+        pos=rod.init_positions,
+        vel=torch.tensor(
+            [0.3, 0.0, 0.0] + 0.1 * rng.standard_normal((n_verts, 3)), dtype=gs.tc_float, device=gs.device
+        ),
+    )
+
+    def rollout(pos, vel):
+        scene.reset()
+        rod.set_position(pos)
+        rod.set_velocity(vel)
+        for _ in range(n_steps):
+            scene.step()
+        return (rod.get_verts_substep_vel() * weights).sum()
+
+    inputs_ad = {name: value.clone().requires_grad_() for name, value in inputs.items()}
+    rollout(**inputs_ad).backward()
+
+    # Directional derivatives along a random direction, with the step and the tolerance their measured floors set
+    steps_and_tols = {
+        "pos": (1e-8, 1e-7),
+        "vel": (3e-5, 5e-8),
+    }
+    for name, value in inputs.items():
+        direction = torch.tensor(rng.standard_normal(value.shape), dtype=gs.tc_float, device=gs.device)
+        step, tol = steps_and_tols[name]
+        with torch.no_grad():
+            loss_plus = rollout(**{**inputs, name: value + step * direction})
+            loss_minus = rollout(**{**inputs, name: value - step * direction})
+        grad_fd = (loss_plus - loss_minus) / (2.0 * step)
+        grad_ad = (inputs_ad[name].grad * direction).sum()
+        assert abs(grad_ad - grad_fd) <= tol * abs(grad_fd), name
+
+
+@pytest.mark.required
+@pytest.mark.parametrize("backend", [gs.cpu, gs.gpu])
 def test_rod_contact_outside_candidates_grad_matches_fd(backend, show_viewer):
     n_verts_b, n_verts_a, dent, n_steps = 21, 11, 0.005, 3
     # Three vertices of the rod B are thrown down so that integrating them dents it, and the inextensibility pulls them
