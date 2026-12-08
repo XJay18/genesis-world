@@ -1137,8 +1137,8 @@ class RodOptions(GravityMixin, TimeBasedMixin):
     n_pbd_iters : int, optional
         Number of projections of the stretching and rod-rod contact constraints per substep. More projections hold the
         length, resolve the contacts more accurately and bring a stiff extensible rod to its stiffness at long substeps,
-        where too few leave it softer than its material, at a runtime cost growing linearly with their number. Defaults
-        to 10.
+        where too few leave it softer than its material, at a runtime cost growing linearly with their number. The
+        stretching of the rods stays stable at any count. Defaults to 10.
     contact_margin : float, optional
         The margin of the search for rod-rod contacts, in meters, where the rods have more pairs of edges than
         'multiplier_contact_candidates' lets them test at every substep. The pairs of edges further apart than the

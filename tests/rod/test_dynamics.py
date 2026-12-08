@@ -172,7 +172,8 @@ def test_rod_weight_follows_linear_density(show_viewer):
 
 
 @pytest.mark.required
-def test_stiff_extensible_rod_hangs_at_its_stretch_at_long_substeps(show_viewer):
+@pytest.mark.parametrize("n_pbd_iters", [100, 1])
+def test_stiff_extensible_rod_hangs_at_its_stretch_at_long_substeps(n_pbd_iters, show_viewer):
     dt, substeps, gravity = 1e-3, 2, -9.81
     scene = gs.Scene(
         sim_options=gs.options.SimOptions(
@@ -180,10 +181,11 @@ def test_stiff_extensible_rod_hangs_at_its_stretch_at_long_substeps(show_viewer)
             substeps=substeps,
             gravity=(0.0, 0.0, gravity),
         ),
-        # The projections of a substep converge on the stretch of the rod at this count, and the damping settles it
+        # The projections of a substep converge on the stretch of the rod at 100 of them, and the damping settles it. A
+        # single one, an odd count, leaves the rod several times softer than its material and settles it more slowly
         rod_options=gs.options.RodOptions(
             damping=300.0,
-            n_pbd_iters=100,
+            n_pbd_iters=n_pbd_iters,
         ),
         viewer_options=gs.options.ViewerOptions(
             camera_pos=(0.3, -0.3, 0.5),
@@ -217,8 +219,9 @@ def test_stiff_extensible_rod_hangs_at_its_stretch_at_long_substeps(show_viewer)
     # K pi r^2
     edges_weight = mass * -gravity * (np.arange(n_verts - 1) + 1.0)
     strain = torch.linalg.norm(rod.get_verts_pos().diff(dim=0), dim=-1) / interval - 1.0
-    assert_allclose(strain, edges_weight / (stiffness * math.pi * radius**2), rtol=1e-9)
-    assert_allclose(rod.get_verts_vel(), 0.0, atol=1e-10)
+    is_converged = n_pbd_iters == 100
+    assert_allclose(strain, edges_weight / (stiffness * math.pi * radius**2), rtol=1e-9 if is_converged else 2e1)
+    assert_allclose(rod.get_verts_vel(), 0.0, atol=1e-10 if is_converged else 2e-8)
 
 
 @pytest.mark.required
