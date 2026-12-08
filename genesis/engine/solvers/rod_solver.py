@@ -2584,16 +2584,23 @@ class RodSolver(GravityMixin, TimeBasedMixin, Solver):
         stretching damping (kind 3), in Pa s.
 
         The stiffness is part of the state rather than of the model, so that a differentiable rollout carries its
-        gradient back to the values given here. A reset of the scene restores it with the rest of the state.
+        gradient back to the values given here. A reset of the scene restores it with the rest of the state. A negative
+        value raises an exception, as it does in the material.
         """
+        assert 0 <= kind <= 3
         stiffness, rods_idx, envs_idx = self._sanitize_io_variables(
             stiffness, rods_idx, self.n_rods, "rods_idx", envs_idx, batched_idx=True
         )
+        # A negative stiffness or damping can cancel the denominator of the stretching projection (see
+        # 'func_gather_stretching')
+        if (stiffness < 0.0).any():
+            gs.raise_exception("The stiffness and the stretching damping of the rods must be non-negative.")
         kernel_set_rods_stiffness(rods_idx, envs_idx, stiffness, self.rod_state, i_kind=kind)
 
     def get_rods_stiffness(self, rods_idx=None, envs_idx=None, *, kind: int):
         """Get the stretching, bending or twisting stiffness or the stretching damping of some rods (see
         'set_rods_stiffness')."""
+        assert 0 <= kind <= 3
         array = (
             self.rod_state.rods.stretching_stiffness,
             self.rod_state.rods.bending_stiffness,

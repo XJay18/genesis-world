@@ -408,8 +408,10 @@ def test_stretching_damping_rings_down_at_its_rate(show_viewer):
     phase = pulsation_damped * time
     elongation_damped = x_init * np.exp(-decay * time) * (np.cos(phase) + decay / pulsation_damped * np.sin(phase))
     assert_allclose(elongations[:, 1], elongation_damped[:, None], atol=1e-2 * x_init)
+    # The undamped rod loses the energy the projections integrate away and gains none
     energy_init = stiffness * area / interval * x_init**2
-    assert (tensor_to_array(torch.stack(energies)) > (1.0 - 5e-2) * energy_init).all()
+    energies = tensor_to_array(torch.stack(energies))
+    assert ((energies > (1.0 - 5e-2) * energy_init) & (energies < energy_init)).all()
 
 
 @pytest.mark.required
@@ -725,6 +727,10 @@ def test_vertex_constraints_reset_with_state(show_viewer):
     verts_offset = gu.inv_transform_by_trans_quat(pos_init[1][:, 19], box_pos_init, box.get_quat())
     bending_stiffness_init = rods[0].get_bending_stiffness()
     rods[0].set_bending_stiffness(2.0 * bending_stiffness_init)
+    with pytest.raises(gs.GenesisException, match="non-negative"):
+        rods[0].set_twisting_stiffness(-1.0, envs_idx=1)
+    with pytest.raises(gs.GenesisException, match="non-negative"):
+        rods[0].set_stretching_damping(-1.0)
     for _ in range(20):
         scene.step()
     pos_env_0 = [rod.get_verts_pos()[0] for rod in rods]
