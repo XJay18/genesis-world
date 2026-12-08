@@ -294,6 +294,11 @@ class RodEntity(Entity):
         self._solver.set_rods_stiffness(stiffness, self._rod_idx, envs_idx, kind=2)
 
     @gs.assert_built
+    def set_stretching_damping(self, damping, envs_idx=None):
+        """Set the stretching damping of the rod in some environments, in Pa s (see 'RodSolver.set_rods_stiffness')."""
+        self._solver.set_rods_stiffness(damping, self._rod_idx, envs_idx, kind=3)
+
+    @gs.assert_built
     def get_stretching_stiffness(self, envs_idx=None):
         """
         Get the stretching stiffness of the rod in some environments, in Pa.
@@ -314,6 +319,11 @@ class RodEntity(Entity):
     def get_twisting_stiffness(self, envs_idx=None):
         """Get the twisting stiffness of the rod in some environments, in Pa (see 'get_stretching_stiffness')."""
         return self._solver.get_rods_stiffness(self._rod_idx, envs_idx, kind=2)[..., 0]
+
+    @gs.assert_built
+    def get_stretching_damping(self, envs_idx=None):
+        """Get the stretching damping of the rod in some environments, in Pa s (see 'get_stretching_stiffness')."""
+        return self._solver.get_rods_stiffness(self._rod_idx, envs_idx, kind=3)[..., 0]
 
     @gs.assert_built
     def set_verts_fixed(self, fixed, verts_idx_local=None, envs_idx=None):

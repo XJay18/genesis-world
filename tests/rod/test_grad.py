@@ -18,6 +18,7 @@ pytestmark = [pytest.mark.precision("64")]
     "case, pad_n_boxes",
     [
         ("constrained", 1),
+        ("damped", 1),
         ("inextensible", 1),
         ("contact", 1),
         ("contact_broadphase", 1),
@@ -56,6 +57,7 @@ def test_initial_state_and_stiffness_grad_matches_fd(case, backend, two_pad_grip
     )
     material = gs.materials.Rod.Base(
         K=1e6,
+        stretching_damping=1e4 if case == "damped" else 0.0,
         E=1e5,
         G=1e4,
         inextensible=case == "inextensible",
@@ -176,6 +178,8 @@ def test_initial_state_and_stiffness_grad_matches_fd(case, backend, two_pad_grip
         K=torch.tensor(1e6, dtype=gs.tc_float, device=gs.device),
         G=torch.tensor(1e4, dtype=gs.tc_float, device=gs.device),
     )
+    if case == "damped":
+        inputs["D"] = torch.tensor(1e4, dtype=gs.tc_float, device=gs.device)
     if case in ("contact", "contact_broadphase", "contact_stale"):
         inputs["vel"][:, 2] -= 0.5
     if case == "contact_rest":
@@ -188,10 +192,10 @@ def test_initial_state_and_stiffness_grad_matches_fd(case, backend, two_pad_grip
         lift_dof = gripper.get_joint("lift").dofs_idx_local
         pads_dof = [gripper.get_joint(name).dofs_idx_local[0] for name in ("left_close", "right_close")]
 
-    def rollout(pos, vel, theta, E, K, G):
+    def rollout(pos, vel, theta, E, K, G, D=None):
         scene.reset()
         # One end of the rod is held, by constraints to world targets or by fixed vertices, which the reset releases
-        if case == "constrained":
+        if case in ("constrained", "damped"):
             rod.set_vertex_constraints([0, 1], target_poss=rod.init_positions[:2])
         if case == "inextensible":
             rod.set_verts_fixed(True, [0, 1])
@@ -205,6 +209,8 @@ def test_initial_state_and_stiffness_grad_matches_fd(case, backend, two_pad_grip
         rod.set_bending_stiffness(E)
         rod.set_stretching_stiffness(K)
         rod.set_twisting_stiffness(G)
+        if D is not None:
+            rod.set_stretching_damping(D)
         for _ in range(n_steps):
             if case in ("squeeze", "squeeze_boxes"):
                 gripper.set_dofs_velocity(0.2, lift_dof)
@@ -220,14 +226,16 @@ def test_initial_state_and_stiffness_grad_matches_fd(case, backend, two_pad_grip
     # Directional derivatives along a random direction, each with the step and the tolerance (relative to the finite
     # difference) its measured floor sets. The stretching stiffness makes the rollout so sensitive to the positions that
     # they take the smallest step. An inextensible rod hardly feels its stretching stiffness, whose derivative takes a
-    # larger step. The contacts with the plane, the box, the post and the pads make the rollout piecewise smooth in the
+    # larger step, and so does the stretching damping, whose strain rate the projections of a stiff rod mostly damp
+    # already. The contacts with the plane, the box, the post and the pads make the rollout piecewise smooth in the
     # positions and stiffnesses, whose finite differences do not converge there, and take smaller steps for the
     # velocities and the bending stiffness. The post touches the rod inside an edge, which both of its vertices share.
-    # The contacts between the edges of the rod switch within the steps of the positions and the stretching stiffness
-    # that the other cases take, so they take ten times smaller ones. The contacts of the rod see the pressed box through
-    # its response to the contacts holding it on the ground, which carries no gradient (see
-    # 'func_rod_rigid_links_response' in legacy_coupler.py): the velocity takes a bias that no step removes, which its
-    # tolerance bounds.
+    # The pads switch a contact within a few steps of the velocity of the squeezed rod, whose loss is rough below that
+    # scale, which bounds the tolerance of its velocity. The contacts between the edges of the rod switch within the
+    # steps of the positions and the stretching stiffness that the other cases take, so they take ten times smaller
+    # ones. The contacts of the rod see the pressed box through its response to the contacts holding it on the ground,
+    # which carries no gradient (see 'func_rod_rigid_links_response' in legacy_coupler.py): the velocity takes a bias
+    # that no step removes, which its tolerance bounds.
     is_rod_contact = case in ("contact", "contact_broadphase", "contact_stale", "contact_rest")
     steps_and_tols = {
         "pos": (1e-8 if is_rod_contact else 1e-7, 5e-5),
@@ -237,11 +245,11 @@ def test_initial_state_and_stiffness_grad_matches_fd(case, backend, two_pad_grip
                 "pressed_box": 3e-7,
                 "box": 1e-6,
                 "plane": 1e-6,
-                "post": 2e-7,
-                "squeeze": 5e-6,
+                "post": 6e-7,
+                "squeeze": 1.5e-6,
                 "squeeze_boxes": 5e-6,
             }.get(case, 1e-5),
-            {"free_box": 5e-6, "pressed_box": 5e-4, "post": 5e-7, "squeeze": 1e-7, "squeeze_boxes": 2e-7}.get(
+            {"free_box": 5e-6, "pressed_box": 5e-4, "post": 5e-7, "squeeze": 2e-6, "squeeze_boxes": 2e-7}.get(
                 case, 2e-6
             ),
         ),
@@ -252,6 +260,7 @@ def test_initial_state_and_stiffness_grad_matches_fd(case, backend, two_pad_grip
         ),
         "K": (1e-3 if case == "inextensible" else 1e-5 if is_rod_contact else 1e-4, 5e-5),
         "G": (3e-4, 5e-6),
+        "D": (1e-3, 5e-6),
     }
     for name, value in inputs.items():
         if case in ("plane", "box", "free_box", "pressed_box", "post", "squeeze", "squeeze_boxes") and name not in (
@@ -261,7 +270,7 @@ def test_initial_state_and_stiffness_grad_matches_fd(case, backend, two_pad_grip
             continue
         direction = torch.tensor(rng.standard_normal(value.shape), dtype=gs.tc_float, device=gs.device)
         step, tol = steps_and_tols[name]
-        eps = step * value if name in ("E", "K", "G") else step
+        eps = step * value if name in ("E", "K", "G", "D") else step
         with torch.no_grad():
             loss_plus = rollout(**{**inputs, name: value + eps * direction})
             loss_minus = rollout(**{**inputs, name: value - eps * direction})
@@ -789,9 +798,9 @@ def test_mid_rollout_attachment_grad_matches_fd(backend, show_viewer):
     # Directional derivatives along a random direction, with the step and the tolerance their measured floors set
     steps_and_tols = {
         "rod_vel": (1e-5, 5e-8),
-        "link_vel": (1e-4, 2e-9),
+        "link_vel": (3e-4, 2e-9),
         "box_vel": (1e-5, 5e-8),
-        "E": (3e-4, 1e-7),
+        "E": (1e-3, 1e-7),
     }
     for name, value in inputs.items():
         direction = torch.tensor(rng.standard_normal(value.shape), dtype=gs.tc_float, device=gs.device)
