@@ -341,8 +341,9 @@ def test_rod_contact_outside_candidates_grad_matches_fd(backend, show_viewer):
     n_verts_b, n_verts_a, dent, n_steps = 21, 11, 0.005, 3
     # Three vertices of the rod B are thrown down so that integrating them dents it, and the inextensibility pulls them
     # back up into the rod A, which sits beyond the contact distance when the broadphase runs. With a margin this small,
-    # the pair is outside of the candidates and only the fallback finds it. RodOptions are shared by the rods of a
-    # solver, so the reference testing all the pairs of edges takes a second scene.
+    # the pair is outside of the candidates and only the fallback finds it. The rod B crosses the rod A inside one of its
+    # edges, where the contacts are differentiable. RodOptions are shared by the rods of a solver, so the reference
+    # testing all the pairs of edges takes a second scene.
     pos_by_config = []
     for multiplier_contact_candidates, contact_margin in ((100000, None), (4, 1e-6)):
         scene = gs.Scene(
@@ -380,7 +381,7 @@ def test_rod_contact_outside_candidates_grad_matches_fd(backend, show_viewer):
             )
             for n_verts, axis, pos, radius in (
                 (n_verts_b, "x", (-0.1, 0.0, 0.0), 0.005),
-                (n_verts_a, "y", (0.0, -0.05, -dent + 0.007 + 3e-5), 0.002),
+                (n_verts_a, "y", (0.0, -0.0475, -dent + 0.007 + 3e-5), 0.002),
             )
         )
         # Far from them, a comb of short rods whose bounding spheres overlap while their capsules stay apart by more
@@ -540,7 +541,7 @@ def test_rod_contact_outside_candidates_grad_matches_fd(backend, show_viewer):
             (vel_ad.grad * direction).sum(),
             (vel + step * direction, vel_pushed, vel_crossing),
             (vel - step * direction, vel_pushed, vel_crossing),
-            1e-5,
+            2e-9,
         ),
         (
             (vel_pushed_ad.grad * direction_pushed).sum(),
