@@ -163,10 +163,62 @@ def test_rod_weight_follows_linear_density(show_viewer):
     stretch = linear_density * -gravity * length**2 / (2.0 * stretching_stiffness_area)
     for _ in range(10):
         scene.step()
+    # The projections hold the weight by moving back the positions the gravity moved every substep, and the velocities
+    # divide the rounding of the positions by the substep
     for rod, pos in zip(rods, pos_rest):
-        assert_allclose(rod.get_total_length(), length + stretch, tol=5e-16)
-        assert_allclose(rod.get_verts_pos(), pos, tol=1e-16)
-        assert_allclose(rod.get_verts_vel(), 0.0, tol=5e-13)
+        assert_allclose(rod.get_total_length(), length + stretch, tol=5e-13)
+        assert_allclose(rod.get_verts_pos(), pos, tol=5e-13)
+        assert_allclose(rod.get_verts_vel(), 0.0, tol=1e-10)
+
+
+@pytest.mark.required
+def test_stiff_extensible_rod_hangs_at_its_stretch_at_long_substeps(show_viewer):
+    dt, substeps, gravity = 1e-3, 2, -9.81
+    scene = gs.Scene(
+        sim_options=gs.options.SimOptions(
+            dt=dt,
+            substeps=substeps,
+            gravity=(0.0, 0.0, gravity),
+        ),
+        # The projections of a substep converge on the stretch of the rod at this count, and the damping settles it
+        rod_options=gs.options.RodOptions(
+            damping=300.0,
+            n_pbd_iters=100,
+        ),
+        viewer_options=gs.options.ViewerOptions(
+            camera_pos=(0.3, -0.3, 0.5),
+            camera_lookat=(0.0, 0.0, 0.5),
+        ),
+        show_viewer=show_viewer,
+    )
+    # A stiff rope hanging from its top vertex, released at its rest length. Its substep is beyond the stability limit
+    # sqrt(m l / (K pi r^2)) = 0.36 ms of a stretching force integrated explicitly.
+    n_verts, interval, mass, radius, stiffness = 10, 0.01, 1e-3, 0.005, 1e6
+    rod = scene.add_entity(
+        morph=gs.morphs.ParameterizedRod(
+            n_vertices=n_verts,
+            interval=interval,
+            axis="z",
+            pos=(0.0, 0.0, 0.5),
+            fixed=(-1,),
+        ),
+        material=gs.materials.Rod.Base(
+            K=stiffness,
+            inextensible=False,
+            segment_mass=mass,
+            segment_radius=radius,
+        ),
+    )
+    scene.build()
+    for _ in range(100):
+        scene.step()
+
+    # The edge j from the bottom holds the weight of the j + 1 vertices below it, which stretches it by that weight over
+    # K pi r^2
+    edges_weight = mass * -gravity * (np.arange(n_verts - 1) + 1.0)
+    strain = torch.linalg.norm(rod.get_verts_pos().diff(dim=0), dim=-1) / interval - 1.0
+    assert_allclose(strain, edges_weight / (stiffness * math.pi * radius**2), rtol=1e-9)
+    assert_allclose(rod.get_verts_vel(), 0.0, atol=1e-10)
 
 
 @pytest.mark.required
@@ -292,6 +344,72 @@ def test_elastic_forces_conserve_energy(show_viewer):
     # The forces are the gradients of the energy at any stretch of the edges, so the total energy only oscillates by
     # the error of the explicit time integration
     assert max(energy_errors) < 5e-4 * energy_init
+
+
+@pytest.mark.required
+def test_stretching_damping_rings_down_at_its_rate(show_viewer):
+    dt, n_steps = 1e-3, 50
+    scene = gs.Scene(
+        # The projections integrate the stretching implicitly, which loses the energy of a mode of pulsation w at the
+        # rate w^2 h for a substep h: short substeps keep it to the loss the undamped rod is bounded by
+        sim_options=gs.options.SimOptions(
+            dt=dt,
+            substeps=50,
+            gravity=(0.0, 0.0, 0.0),
+        ),
+        viewer_options=gs.options.ViewerOptions(
+            camera_pos=(0.0, -0.8, 0.6),
+            camera_lookat=(0.0, 0.1, 0.5),
+        ),
+        show_viewer=show_viewer,
+    )
+    # Two straight rods of two edges, undamped and damped, their ends pulled out by a tenth of an edge and released
+    interval, mass, radius, stiffness, x_init = 0.1, 0.01, 0.01, 5e4, 0.01
+    rods = [
+        scene.add_entity(
+            morph=gs.morphs.ParameterizedRod(
+                n_vertices=3,
+                interval=interval,
+                pos=(-interval, y, 0.5),
+            ),
+            material=gs.materials.Rod.Base(
+                K=stiffness,
+                stretching_damping=damping,
+                inextensible=False,
+                segment_mass=mass,
+                segment_radius=radius,
+            ),
+        )
+        for y, damping in ((0.0, 0.0), (0.2, 64.0))
+    ]
+    scene.build()
+    for rod in rods:
+        pos = rod.get_verts_pos()
+        pos[0, 0] -= x_init
+        pos[2, 0] += x_init
+        rod.set_position(pos)
+
+    elongations, energies = [], []
+    for _ in range(n_steps):
+        scene.step()
+        elongations.append(torch.stack([torch.linalg.norm(rod.get_verts_pos().diff(dim=0), dim=-1) for rod in rods]))
+        vel = rods[0].get_verts_vel()
+        energies.append(rods[0].get_energy().sum() + 0.5 * mass * (vel**2).sum())
+    elongations = tensor_to_array(torch.stack(elongations)) - interval
+
+    # The middle vertex stays still, so that each end oscillates on its edge as a mass on a spring of stiffness
+    # k = K pi r^2 / l with a dashpot c = stretching_damping pi r^2 / l, ringing down at the rate c / (2 m)
+    area = math.pi * radius**2
+    pulsation = math.sqrt(stiffness * area / interval / mass)
+    time = dt * np.arange(1, n_steps + 1)
+    assert_allclose(elongations[:, 0], x_init * np.cos(pulsation * time)[:, None], atol=2e-2 * x_init)
+    decay = rods[1].material.stretching_damping * area / interval / (2.0 * mass)
+    pulsation_damped = math.sqrt(pulsation**2 - decay**2)
+    phase = pulsation_damped * time
+    elongation_damped = x_init * np.exp(-decay * time) * (np.cos(phase) + decay / pulsation_damped * np.sin(phase))
+    assert_allclose(elongations[:, 1], elongation_damped[:, None], atol=1e-2 * x_init)
+    energy_init = stiffness * area / interval * x_init**2
+    assert (tensor_to_array(torch.stack(energies)) > (1.0 - 5e-2) * energy_init).all()
 
 
 @pytest.mark.required

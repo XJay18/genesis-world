@@ -20,8 +20,20 @@ class Base(Material["RodEntity"]):
     Parameters
     ----------
     K : float, optional
-        Stretching stiffness, the Young's modulus of the rod in tension, in Pa. Zero leaves the length of the edges to
-        the inextensibility constraint alone. A stiff value needs a short substep to stay stable. Default is 0.
+        Stretching stiffness, the Young's modulus of the rod in tension, in Pa. An extensible rod stretches by its
+        tension over K pi r^2, r being its radius, which the projections of each substep resolve: it stays stable at any
+        substep, but a stiff rod at a long substep needs more projections to reach its stiffness (see
+        'RodOptions.n_pbd_iters') and acts softer otherwise. Zero lets an extensible rod stretch freely. On an
+        inextensible rod, the stiffness acts on the drift of length its projections leave, and a stiff value needs a
+        short substep to stay stable. Default is 0.
+    stretching_damping : float, optional
+        Stretching damping, the viscosity of an extensible rod in tension, in Pa s: the rod resists the rate of its
+        strain with a stress of this value times that rate, on top of the stress K times its strain. It damps the
+        oscillations of the length of the rod, an edge between two vertices of mass m and rest length l ringing down at
+        the rate stretching_damping * pi r^2 / (m l), the faster ones first, and the vibrations of a knot held under
+        tension with them. The cost is a slower stretch: the rod creeps to the stretch of a new load over about
+        stretching_damping / K seconds. Zero keeps the stretching elastic. It leaves an inextensible rod unchanged.
+        Default is 0.
     E : float, optional
         Bending stiffness, the Young's modulus of the rod in bending, in Pa. Zero disables bending. A stiff value needs
         a short substep: the bending stays stable while E < m l^3 / (pi r^4 dt^2), with m the mass of a vertex, l the
@@ -58,9 +70,10 @@ class Base(Material["RodEntity"]):
         slope of soft material slides down it. A high value holds the rod in place but also drags the material along
         with it. Default is 0.3.
     inextensible : bool, optional
-        Whether the edges keep their rest length through a projection every substep. It allows a much larger time step
-        than a stiff stretching energy, at the cost of a small drift of the length the projection leaves. Default is
-        True.
+        Whether the edges keep their rest length through a projection every substep, at the cost of a small drift of the
+        length the projection leaves. An inextensible rod held beyond its length, as a knot whose ends are pulled apart,
+        has no stretch to give and presses its contacts into each other instead, whereas an extensible rod takes the
+        load through the stretch its stiffness K sets. Default is True.
     segment_mass : float, optional
         Mass of each vertex, in kg, whatever the length of its edges: the mass of the rod grows with its number of
         vertices. Default is 0.02.
@@ -89,6 +102,7 @@ class Base(Material["RodEntity"]):
     structure: ClassVar[STRUCTURE] = STRUCTURE.DEFORMABLE
 
     K: NonNegativeFloat = 0.0
+    stretching_damping: NonNegativeFloat = 0.0
     E: NonNegativeFloat = 1.0e6
     G: NonNegativeFloat = 1.0e6
     plastic_yield: float = Field(default=math.inf, ge=0.0, allow_inf_nan=True)

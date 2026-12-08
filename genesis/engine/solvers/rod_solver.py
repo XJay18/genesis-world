@@ -170,7 +170,7 @@ class RodInfo(Data):
 
 
 class RodsState(Data, kind=DataKind.STATE, shape=(RODS, ENVS)):
-    """The stretching, bending and twisting stiffness of each rod in each environment.
+    """The stretching, bending and twisting stiffness of each rod in each environment, and its stretching damping.
 
     They are state rather than model parameters so that a rollout carries their gradient (see 'mutates').
     """
@@ -178,6 +178,7 @@ class RodsState(Data, kind=DataKind.STATE, shape=(RODS, ENVS)):
     stretching_stiffness: qd.Tensor = field(float, grad=True)
     bending_stiffness: qd.Tensor = field(float, grad=True)
     twisting_stiffness: qd.Tensor = field(float, grad=True)
+    stretching_damping: qd.Tensor = field(float, grad=True)
 
 
 class RodVertsState(Data, kind=DataKind.STATE, shape=(ROD_VERTS, ENVS)):
@@ -202,7 +203,7 @@ class RodVertsState(Data, kind=DataKind.STATE, shape=(ROD_VERTS, ENVS)):
     # two steps, it holds the position at the start of the last substep, or the position of a vertex placed since by
     # the build, a setter or a restore of the state (see 'RodSolver.get_verts_substep_vel')
     pos_prev: qd.Tensor = field((float, 3), kind=DataKind.SCRATCH, grad=True)
-    dp_inextensibility: qd.Tensor = field((float, 3), kind=DataKind.SCRATCH, grad=True)
+    dp_stretching: qd.Tensor = field((float, 3), kind=DataKind.SCRATCH, grad=True)
     dp_contact: qd.Tensor = field((float, 3), kind=DataKind.SCRATCH, grad=True, labels=ROD_CONTACTS)
     dp_friction: qd.Tensor = field((float, 3), kind=DataKind.SCRATCH, grad=True, labels=ROD_CONTACTS)
     # The number of rod-rod contacts moving the vertex in the projection, over which they share their moves of the
@@ -255,12 +256,18 @@ class RodEdgesState(Data, kind=DataKind.STATE, shape=(ROD_EDGES, ENVS)):
     tangent: qd.Tensor = field((float, 3), kind=DataKind.DERIVED, grad=True)
     d1: qd.Tensor = field((float, 3), kind=DataKind.DERIVED, grad=True)
     d2: qd.Tensor = field((float, 3), kind=DataKind.DERIVED, grad=True)
-    # The gradient of the stretching energy of the edge with respect to the position of its second vertex, the opposite
-    # of the one with respect to its first vertex
+    # The gradient of the stretching energy of the edge of an inextensible rod with respect to the position of its
+    # second vertex, the opposite of the one with respect to its first vertex, zero for an extensible rod, whose
+    # stretching the projections resolve (see func_gather_stretching)
     stretching_force: qd.Tensor = field((float, 3), kind=DataKind.DERIVED, grad=True)
     stretching_energy: qd.Tensor = field(float, kind=DataKind.DERIVED)
     d1_ref_next: qd.Tensor = field((float, 3), kind=DataKind.SCRATCH, grad=True)
     d2_ref_next: qd.Tensor = field((float, 3), kind=DataKind.SCRATCH, grad=True)
+    # The Lagrange multiplier of the stretching constraint of the edge (in kg m, the change of momentum times the
+    # substep), summed over the projections of the substep, and the step of it the last projection computed, which the
+    # next one adds before computing its own (see func_gather_stretching)
+    stretching_multiplier: qd.Tensor = field(float, kind=DataKind.SCRATCH, grad=True)
+    stretching_multiplier_delta: qd.Tensor = field(float, kind=DataKind.SCRATCH, grad=True)
 
 
 class RodHingesState(Data, kind=DataKind.STATE, shape=(ROD_HINGES, ENVS)):
@@ -687,10 +694,10 @@ def func_last_projection_correction(
 ) -> qd.types.vector(3):
     """Return the correction of the position of a vertex the last projection of the rods computed and left to apply:
     the one of the rod-rod contacts, summed over the contacts moving the vertex, where pairs of edges are tested, the
-    one of the inextensibility otherwise.
+    one of the stretching otherwise.
 
     The projections of a substep chain their kernels, each applying the correction of the previous one before computing
-    its own (see 'kernel_project_rod_inextensibility'). With `is_deterministic` (see RodConfig), the contacts left their
+    its own (see 'kernel_project_rod_stretching'). With `is_deterministic` (see RodConfig), the contacts left their
     corrections in carry-free sums, which the vertex reads into 'dp_contact' here, the kernel applying them being the
     only one to read them.
     """
@@ -712,7 +719,7 @@ def func_taken_projection_correction(
     if qd.static(rod_config.has_edge_pairs):
         dp = rod_state.verts.dp_contact[i_v, i_b]
     else:
-        dp = rod_state.verts.dp_inextensibility[i_v, i_b]
+        dp = rod_state.verts.dp_stretching[i_v, i_b]
     return dp
 
 
@@ -906,13 +913,18 @@ def func_compute_rod_forces(rod_state: RodState, rod_info: RodInfo):
         rod_state.edges.d1[i_e, i_b] = qd.cos(theta) * d1_ref + qd.sin(theta) * d2_ref
         rod_state.edges.d2[i_e, i_b] = -qd.sin(theta) * d1_ref + qd.cos(theta) * d2_ref
 
-        # Stretching, through the strain of the edge with respect to its rest length
+        # Stretching, through the strain of the edge with respect to its rest length. The projections resolve the
+        # stretching of an extensible rod (see func_gather_stretching), and the force acts on an inextensible one alone,
+        # on the length its projections leave
         rest_length = rod_info.edges.rest_length[i_e]
         radius = 0.5 * (rod_info.verts.radius[i_v_s] + rod_info.verts.radius[i_v_e])
         stiffness_area = rod_state.rods.stretching_stiffness[i_r, i_b] * math.pi * radius * radius
         strain = length / rest_length - 1.0
         rod_state.edges.stretching_energy[i_e, i_b] = 0.5 * stiffness_area * strain * strain * rest_length
-        rod_state.edges.stretching_force[i_e, i_b] = stiffness_area * strain * tangent
+        stretching_force = qd.Vector.zero(gs.qd_float, 3)
+        if rod_info.rods.is_inextensible[i_r]:
+            stretching_force = stiffness_area * strain * tangent
+        rod_state.edges.stretching_force[i_e, i_b] = stretching_force
 
     for i_h, i_b in qd.ndrange(*rod_state.hinges.twist.shape, axes=qd.static(eoa(rod_state.hinges.twist))):
         i_e_s, i_e_e = rod_info.hinges.edges_idx[i_h]
@@ -1045,37 +1057,71 @@ def kernel_update_rod_velocities(rod_state: RodState, rod_info: RodInfo):
 
 
 @qd.func
-def func_gather_inextensibility(i_v: int, i_b: int, rod_state: RodState, rod_info: RodInfo) -> qd.types.vector(3):
-    """Return the sum of the corrections the edges of a vertex ask of its position to recover their rest length.
+def func_gather_stretching(i_v: int, i_b: int, rod_state: RodState, rod_info: RodInfo) -> qd.types.vector(3):
+    """Return the sum of the corrections the stretching constraints of the edges of a vertex ask of its position, and
+    write the step of the multiplier of the edge the vertex starts.
 
-    Each edge splits the correction between its two vertices in proportion to their inverse masses.
+    Each edge is a compliant, damped constraint on its length (extended position-based dynamics, XPBD): the step of its
+    multiplier is 'dlambda = -(C + a lambda + g n . dx) / ((1 + g) w + a)', with 'C' the stretch of the edge, 'lambda'
+    its multiplier, 'w' the sum of the inverse masses of its two vertices, 'n' its tangent, 'dx' the move of its second
+    vertex relative to its first one since the start of the substep, 'a = l / (K A dt^2)' its compliance over the
+    squared substep and 'g = eta / (K dt)' its damping, 'K' and 'eta' being the stretching stiffness and damping of the
+    rod, 'A' its cross-section and 'l' the rest length of the edge. An inextensible rod takes zero compliance and zero
+    damping, which projects the edge onto its rest length. Each edge splits the correction between its two vertices in
+    proportion to their inverse masses.
     """
     dp = qd.Vector.zero(gs.qd_float, 3)
     for i_slot in qd.static(range(2)):
         i_e = rod_info.verts.edges_idx[i_v][i_slot]
         if i_e >= 0:
+            multiplier_delta = gs.qd_float(0.0)
             i_r = rod_info.edges.rod_idx[i_e]
-            if rod_info.rods.is_inextensible[i_r]:
-                i_v_s, i_v_e = rod_info.edges.verts_idx[i_e]
-                inv_mass_s = func_inverse_mass(i_v_s, i_b, rod_state, rod_info)
-                inv_mass_e = func_inverse_mass(i_v_e, i_b, rod_state, rod_info)
-                inv_mass_sum = inv_mass_s + inv_mass_e
-                edge = rod_state.verts.pos[i_v_e, i_b] - rod_state.verts.pos[i_v_s, i_b]
-                length = edge.norm()
-                if inv_mass_sum > rod_info.EPS[None] and length > rod_info.EPS[None]:
-                    correction = (length - rod_info.edges.rest_length[i_e]) / (inv_mass_sum * length) * edge
-                    # The vertex ends the first edge and starts the second
-                    if qd.static(i_slot == 0):
-                        dp -= inv_mass_e * correction
-                    else:
-                        dp += inv_mass_s * correction
+            i_v_s, i_v_e = rod_info.edges.verts_idx[i_e]
+            inv_mass_s = func_inverse_mass(i_v_s, i_b, rod_state, rod_info)
+            inv_mass_e = func_inverse_mass(i_v_e, i_b, rod_state, rod_info)
+            inv_mass_sum = inv_mass_s + inv_mass_e
+            edge = rod_state.verts.pos[i_v_e, i_b] - rod_state.verts.pos[i_v_s, i_b]
+            length = edge.norm()
+            if inv_mass_sum > rod_info.EPS[None] and length > rod_info.EPS[None]:
+                # The step is computed with its numerator and denominator multiplied by the stiffness, which keeps it
+                # finite and smooth down to zero stiffness, where the edge stretches freely. An inextensible rod takes
+                # a unit factor and no compliance nor damping, whose zero terms leave its correction to the rounding
+                # of the bare projection.
+                stiffness = gs.qd_float(1.0)
+                compliance_stiffness = gs.qd_float(0.0)
+                damping_stiffness = gs.qd_float(0.0)
+                if not rod_info.rods.is_inextensible[i_r]:
+                    dt = rod_info.substep_dt[None]
+                    radius = 0.5 * (rod_info.verts.radius[i_v_s] + rod_info.verts.radius[i_v_e])
+                    stiffness = rod_state.rods.stretching_stiffness[i_r, i_b]
+                    compliance_stiffness = rod_info.edges.rest_length[i_e] / (math.pi * radius * radius * dt * dt)
+                    damping_stiffness = rod_state.rods.stretching_damping[i_r, i_b] / dt
+                move = (rod_state.verts.pos[i_v_e, i_b] - rod_state.verts.pos_prev[i_v_e, i_b]) - (
+                    rod_state.verts.pos[i_v_s, i_b] - rod_state.verts.pos_prev[i_v_s, i_b]
+                )
+                residual = (
+                    stiffness * (length - rod_info.edges.rest_length[i_e])
+                    + compliance_stiffness * rod_state.edges.stretching_multiplier[i_e, i_b]
+                    + damping_stiffness * move.dot(edge) / length
+                )
+                denominator = (stiffness + damping_stiffness) * inv_mass_sum + compliance_stiffness
+                correction = residual / (denominator * length) * edge
+                multiplier_delta = -residual / denominator
+                # The vertex ends the first edge and starts the second
+                if qd.static(i_slot == 0):
+                    dp -= inv_mass_e * correction
+                else:
+                    dp += inv_mass_s * correction
+            # Each edge has one first vertex, the only one to write its step
+            if qd.static(i_slot == 1):
+                rod_state.edges.stretching_multiplier_delta[i_e, i_b] = multiplier_delta
     return dp
 
 
 @qd.func
 def func_integrate_rod_positions(rod_state: RodState, rod_info: RodInfo):
     """Integrate the positions and the twist angles of the rods over a substep, then compute the first corrections of
-    the inextensibility constraints (see 'kernel_project_rod_inextensibility')."""
+    the stretching constraints, from multipliers starting at zero (see 'kernel_project_rod_stretching')."""
     for i_v, i_b in qd.ndrange(*rod_state.verts.pos.shape, axes=qd.static(eoa(rod_state.verts.pos))):
         rod_state.verts.pos_prev[i_v, i_b] = rod_state.verts.pos[i_v, i_b]
         if func_is_free(i_v, i_b, rod_state):
@@ -1089,9 +1135,10 @@ def func_integrate_rod_positions(rod_state: RodState, rod_info: RodInfo):
             rod_state.edges.theta[i_e, i_b] = (
                 rod_state.edges.theta[i_e, i_b] + rod_info.substep_dt[None] * rod_state.edges.omega[i_e, i_b]
             )
+        rod_state.edges.stretching_multiplier[i_e, i_b] = 0.0
 
     for i_v, i_b in qd.ndrange(*rod_state.verts.pos.shape, axes=qd.static(eoa(rod_state.verts.pos))):
-        rod_state.verts.dp_inextensibility[i_v, i_b] = func_gather_inextensibility(i_v, i_b, rod_state, rod_info)
+        rod_state.verts.dp_stretching[i_v, i_b] = func_gather_stretching(i_v, i_b, rod_state, rod_info)
 
 
 @qd.kernel(fastcache=True)
@@ -1100,46 +1147,51 @@ def kernel_integrate_rod_positions(rod_state: RodState, rod_info: RodInfo):
     func_integrate_rod_positions(rod_state, rod_info)
 
 
-# The projections of the inextensibility and contact constraints run as a chain of kernels, each applying the
-# corrections the previous one computed before computing its own from the positions this leaves. Within a kernel, the
-# positions are written once, linearly, before any loop reads them, so that autodiff reverses every loop at the values
-# it read. The chain of a substep is: 'kernel_integrate_rod_positions', then for each projection the contacts and the
-# inextensibility of the next one, then the friction of the rod-rod contacts ('kernel_project_rod_friction'), the
-# contacts with the rigid geoms where the rods couple with them ('LegacyCoupler.project_rod_rigid_contacts'), and
-# 'kernel_finalize_rod_positions'.
+# The projections of the stretching and contact constraints run as a chain of kernels, each applying the corrections
+# the previous one computed before computing its own from the positions this leaves. Within a kernel, the positions and
+# the multipliers of the stretching are written once, linearly, before any loop reads them, so that autodiff reverses
+# every loop at the values it read. The chain of a substep is: 'kernel_integrate_rod_positions', then for each
+# projection the contacts and the stretching of the next one, then the friction of the rod-rod contacts
+# ('kernel_project_rod_friction'), the contacts with the rigid geoms where the rods couple with them
+# ('LegacyCoupler.project_rod_rigid_contacts'), and 'kernel_finalize_rod_positions'.
 @qd.func
-def func_project_rod_inextensibility(
-    rod_state: RodState, rod_info: RodInfo, rod_config: qd.template(), project_inextensibility: qd.template()
+def func_project_rod_stretching(
+    rod_state: RodState, rod_info: RodInfo, rod_config: qd.template(), project_stretching: qd.template()
 ):
     """
-    Apply the corrections of the last projection, then compute the corrections of the inextensibility constraints.
+    Apply the corrections of the last projection, then compute the corrections of the stretching constraints.
 
-    Where `project_inextensibility` (a literal, or the argument of the kernel passed by reference, see
+    Where `project_stretching` (a literal, or the argument of the kernel passed by reference, see
     func_project_rod_contacts) is false, nothing is done: the last projection of a substep leaves the corrections of its
     contacts to the next stage.
     """
     for i_v, i_b in qd.ndrange(*rod_state.verts.pos.shape, axes=qd.static(eoa(rod_state.verts.pos))):
-        if project_inextensibility:
+        if project_stretching:
             rod_state.verts.pos[i_v, i_b] = rod_state.verts.pos[i_v, i_b] + func_last_projection_correction(
                 i_v, i_b, rod_state, rod_config
             )
-    func_gather_rod_inextensibility(rod_state, rod_info, project_inextensibility)
+    func_gather_rod_stretching(rod_state, rod_info, project_stretching)
 
 
 @qd.func
-def func_gather_rod_inextensibility(rod_state: RodState, rod_info: RodInfo, project_inextensibility: qd.template()):
-    """Compute the corrections of the inextensibility constraints where `project_inextensibility` (see
-    func_project_rod_inextensibility)."""
+def func_gather_rod_stretching(rod_state: RodState, rod_info: RodInfo, project_stretching: qd.template()):
+    """Add the steps of the multipliers of the last projection, then compute the corrections of the stretching
+    constraints where `project_stretching` (see func_project_rod_stretching)."""
+    for i_e, i_b in qd.ndrange(*rod_state.edges.theta.shape, axes=qd.static(eoa(rod_state.edges.theta))):
+        if project_stretching:
+            rod_state.edges.stretching_multiplier[i_e, i_b] = (
+                rod_state.edges.stretching_multiplier[i_e, i_b] + rod_state.edges.stretching_multiplier_delta[i_e, i_b]
+            )
     for i_v, i_b in qd.ndrange(*rod_state.verts.pos.shape, axes=qd.static(eoa(rod_state.verts.pos))):
-        if project_inextensibility:
-            rod_state.verts.dp_inextensibility[i_v, i_b] = func_gather_inextensibility(i_v, i_b, rod_state, rod_info)
+        if project_stretching:
+            rod_state.verts.dp_stretching[i_v, i_b] = func_gather_stretching(i_v, i_b, rod_state, rod_info)
 
 
 @reversed_with_atomic_sums
 @qd.kernel(fastcache=True)
-def kernel_project_rod_inextensibility(rod_state: RodState, rod_info: RodInfo, rod_config: qd.template()):
-    """Run a projection of the inextensibility constraints (see func_project_rod_inextensibility)."""
-    func_project_rod_inextensibility(rod_state, rod_info, rod_config, project_inextensibility=True)
+def kernel_project_rod_stretching(rod_state: RodState, rod_info: RodInfo, rod_config: qd.template()):
+    """Run a projection of the stretching constraints (see func_project_rod_stretching)."""
+    func_project_rod_stretching(rod_state, rod_info, rod_config, project_stretching=True)
 
 
 # FIXME: quadrants#1001 - the backward pass saves what a kernel may write by its source, both branches of a static
@@ -1149,14 +1201,14 @@ def kernel_project_rod_inextensibility(rod_state: RodState, rod_info: RodInfo, r
 # either way, since the projection reads it.
 @reversed_with_atomic_sums
 @qd.kernel(fastcache=True)
-def kernel_project_rod_inextensibility_atomic(rod_state: RodState, rod_info: RodInfo, rod_config: qd.template()):
-    """Run a projection of the inextensibility constraints whose contacts sum through atomics, without
-    `is_deterministic` (see func_project_rod_inextensibility)."""
+def kernel_project_rod_stretching_atomic(rod_state: RodState, rod_info: RodInfo, rod_config: qd.template()):
+    """Run a projection of the stretching constraints whose contacts sum through atomics, without
+    `is_deterministic` (see func_project_rod_stretching)."""
     for i_v, i_b in qd.ndrange(*rod_state.verts.pos.shape, axes=qd.static(eoa(rod_state.verts.pos))):
         rod_state.verts.pos[i_v, i_b] = rod_state.verts.pos[i_v, i_b] + func_taken_projection_correction(
             i_v, i_b, rod_state, rod_config
         )
-    func_gather_rod_inextensibility(rod_state, rod_info, project_inextensibility=True)
+    func_gather_rod_stretching(rod_state, rod_info, project_stretching=True)
 
 
 @qd.func
@@ -1460,7 +1512,7 @@ def func_project_rod_edge_pair(
 def func_project_rod_contacts(
     i_iter: qd.template(), rod_state: RodState, rod_info: RodInfo, rod_config: qd.template(), errno: qd.Tensor
 ):
-    """Apply the corrections of the inextensibility constraints, then compute those of the rod-rod contacts.
+    """Apply the corrections of the stretching constraints, then compute those of the rod-rod contacts.
 
     `i_iter` is the index of the projection in the substep, the argument of the kernel passed by reference: a copy of a
     runtime value at the top level of a kernel is a statement outside of its loops, which autodiff refuses.
@@ -1481,7 +1533,7 @@ def func_project_rod_contacts(
     N_PROBES = qd.static(8)
     HASH_MULTIPLIER = qd.static(0x5BD1E995)
     for i_v, i_b in qd.ndrange(*rod_state.verts.pos.shape, axes=qd.static(eoa(rod_state.verts.pos))):
-        pos = rod_state.verts.pos[i_v, i_b] + rod_state.verts.dp_inextensibility[i_v, i_b]
+        pos = rod_state.verts.pos[i_v, i_b] + rod_state.verts.dp_stretching[i_v, i_b]
         rod_state.verts.pos[i_v, i_b] = pos
         rod_state.verts.dp_contact[i_v, i_b] = qd.Vector.zero(gs.qd_float, 3)
         rod_state.verts.n_contacts[i_v, i_b] = 0
@@ -1819,17 +1871,17 @@ def kernel_project_rod_iteration(
     rod_state: RodState,
     rod_info: RodInfo,
     rod_config: qd.template(),
-    project_inextensibility: bool,
+    project_stretching: bool,
     errno: qd.Tensor,
 ):
-    """Run a projection of the rod-rod contacts, then the inextensibility constraints of the next one, as one graph.
+    """Run a projection of the rod-rod contacts, then the stretching constraints of the next one, as one graph.
 
-    `i_iter` is the index of the projection in the substep, and `project_inextensibility` whether a projection follows
-    (see func_project_rod_contacts and func_project_rod_inextensibility).
+    `i_iter` is the index of the projection in the substep, and `project_stretching` whether a projection follows
+    (see func_project_rod_contacts and func_project_rod_stretching).
     """
     if qd.static(rod_config.has_edge_pairs):
         func_project_rod_contacts(i_iter, rod_state, rod_info, rod_config, errno)
-    func_project_rod_inextensibility(rod_state, rod_info, rod_config, project_inextensibility)
+    func_project_rod_stretching(rod_state, rod_info, rod_config, project_stretching)
 
 
 @qd.kernel(graph=True, fastcache=True)
@@ -1951,8 +2003,10 @@ def kernel_set_rods_stiffness(
                 rod_state.rods.stretching_stiffness[i_r, i_b] = stiffness[i_b_, i_r_]
             elif qd.static(i_kind == 1):
                 rod_state.rods.bending_stiffness[i_r, i_b] = stiffness[i_b_, i_r_]
-            else:
+            elif qd.static(i_kind == 2):
                 rod_state.rods.twisting_stiffness[i_r, i_b] = stiffness[i_b_, i_r_]
+            else:
+                rod_state.rods.stretching_damping[i_r, i_b] = stiffness[i_b_, i_r_]
 
 
 @qd.kernel(fastcache=True)
@@ -2005,9 +2059,10 @@ class RodSolver(GravityMixin, TimeBasedMixin, Solver):
     Solver of the rods: discrete elastic rods with stretching, bending and twisting energies.
 
     Each substep integrates the velocities from the gradients of the elastic energies (symplectic Euler), exchanges
-    impulses with the MPM materials the rods touch, integrates the positions, projects them on the inextensibility and
-    rod-rod contact constraints, corrects them for the friction of the rod-rod contacts, projects them out of the rigid
-    geoms that need coupling, then updates the velocities from the projected positions.
+    impulses with the MPM materials the rods touch, integrates the positions, projects them on the stretching and rod-rod
+    contact constraints, corrects them for the friction of the rod-rod contacts, projects them out of the rigid geoms
+    that need coupling, then updates the velocities from the projected positions. The stretching of an extensible rod is
+    a compliant, damped constraint of its projections, and that of an inextensible rod a rigid one.
     """
 
     entity_spec_cls: ClassVar[type[gs.entities.Spec]] = gs.entities.Rod
@@ -2328,6 +2383,7 @@ class RodSolver(GravityMixin, TimeBasedMixin, Solver):
             (state.rods.stretching_stiffness, [material.K for material in materials], gs.tc_float),
             (state.rods.bending_stiffness, [material.E for material in materials], gs.tc_float),
             (state.rods.twisting_stiffness, [material.G for material in materials], gs.tc_float),
+            (state.rods.stretching_damping, [material.stretching_damping for material in materials], gs.tc_float),
         ):
             tensor = torch.as_tensor(value, dtype=dtype, device=gs.device)
             # The arrays of every environment start from the same values, the environment being their last index
@@ -2366,18 +2422,18 @@ class RodSolver(GravityMixin, TimeBasedMixin, Solver):
             kernel_integrate_rod_positions(self.rod_state, self.rod_info)
             if self.rod_config.has_broadphase:
                 kernel_update_rod_contact_candidates(self.rod_state, self.rod_info, self.data_manager.errno)
-            # See kernel_project_rod_inextensibility_atomic
+            # See kernel_project_rod_stretching_atomic
             if self.rod_config.is_deterministic:
-                kernel_inextensibility = kernel_project_rod_inextensibility
+                kernel_stretching = kernel_project_rod_stretching
             else:
-                kernel_inextensibility = kernel_project_rod_inextensibility_atomic
+                kernel_stretching = kernel_project_rod_stretching_atomic
             for i_iter in range(self._n_pbd_iters):
                 if self.rod_config.has_edge_pairs:
                     kernel_project_rod_contacts(
                         i_iter, self.rod_state, self.rod_info, self.rod_config, self.data_manager.errno
                     )
                 if i_iter < self._n_pbd_iters - 1:
-                    kernel_inextensibility(self.rod_state, self.rod_info, self.rod_config)
+                    kernel_stretching(self.rod_state, self.rod_info, self.rod_config)
             if self.rod_config.has_edge_pairs:
                 kernel_project_rod_friction(self.rod_state, self.rod_info, self.rod_config)
         else:
@@ -2388,7 +2444,7 @@ class RodSolver(GravityMixin, TimeBasedMixin, Solver):
                     self.rod_state,
                     self.rod_info,
                     self.rod_config,
-                    project_inextensibility=i_iter < self._n_pbd_iters - 1,
+                    project_stretching=i_iter < self._n_pbd_iters - 1,
                     errno=self.data_manager.errno,
                 )
             if self.rod_config.has_edge_pairs:
@@ -2524,7 +2580,8 @@ class RodSolver(GravityMixin, TimeBasedMixin, Solver):
     @mutates()
     def set_rods_stiffness(self, stiffness, rods_idx=None, envs_idx=None, *, kind: int):
         """
-        Set the stretching (kind 0), bending (kind 1) or twisting (kind 2) stiffness of some rods, in Pa.
+        Set the stretching (kind 0), bending (kind 1) or twisting (kind 2) stiffness of some rods, in Pa, or their
+        stretching damping (kind 3), in Pa s.
 
         The stiffness is part of the state rather than of the model, so that a differentiable rollout carries its
         gradient back to the values given here. A reset of the scene restores it with the rest of the state.
@@ -2535,11 +2592,13 @@ class RodSolver(GravityMixin, TimeBasedMixin, Solver):
         kernel_set_rods_stiffness(rods_idx, envs_idx, stiffness, self.rod_state, i_kind=kind)
 
     def get_rods_stiffness(self, rods_idx=None, envs_idx=None, *, kind: int):
-        """Get the stretching, bending or twisting stiffness of some rods (see 'set_rods_stiffness')."""
+        """Get the stretching, bending or twisting stiffness or the stretching damping of some rods (see
+        'set_rods_stiffness')."""
         array = (
             self.rod_state.rods.stretching_stiffness,
             self.rod_state.rods.bending_stiffness,
             self.rod_state.rods.twisting_stiffness,
+            self.rod_state.rods.stretching_damping,
         )[kind]
         tensor = self._read_data(array, envs_idx, rods_idx, copy=True)
         return tensor[0] if self.n_envs == 0 else tensor
