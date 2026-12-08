@@ -3277,8 +3277,8 @@ def func_rod_rigid_contact_share(
     which push back by as much, so that its share of the point would only push the links apart. The point then acts on
     the rod through the other vertex alone, which turns the rod into the grip: the rims of two pads squeezing a rod
     across their faces turn it until the faces reach it, where a share of the squeezed vertex stops the pads on the
-    rims. The other vertex resolves its share of the point through its contact with the geom, the same point or, where
-    its sphere or its other edge holds the geom instead, that contact (see 'func_project_rod_rigid_normal'). Where the
+    rims. The other vertex resolves its share of the point through its contact with the link, the same point or, where
+    its sphere or its other edge holds the link instead, that contact (see 'func_project_rod_rigid_normal'). Where the
     other vertex is squeezed or held too, no vertex of the edge moves the point, and both resolve their shares by
     pushing the link back.
 
@@ -3804,21 +3804,23 @@ def func_project_rod_rigid_normal(
     """Apply the last correction of the rods, find their contacts with the rigid geoms that need coupling, and compute
     the normal impulses of the contacts and the normal corrections of the rods.
 
-    A vertex has at most one contact with each geom (see 'RodRigidContacts'): its sphere where the sphere touches the
-    geom, and otherwise, of the deepest points of its two edges (see 'func_rod_rigid_contact_search'), the one pressing
-    it deepest, its penetration weighted by the weight of the vertex in the point along the edge. A vertex touching a
-    geom keeps that contact whatever the edges next to it do: the rim of a geom across an edge is held by the vertices
-    whose spheres miss it, and a vertex squeezed between two pads keeps both faces rather than trading one for the rim,
-    over which the rod would roll out of the grip. A point inside an edge is a contact of both vertices where neither
-    sphere touches, each resolving its share of the point (see 'func_rod_rigid_contact_share'), so that the two resolve
-    the whole point between them where they move, and the shares change continuously as the point moves along the
-    edge. The contact takes over the anchor of the contact of the vertex with the same geom at the last substep (see
-    'RodRigidAnchors'), whichever of its sphere and edges the point was on.
+    A vertex has one contact with each link it touches (see 'RodRigidContacts'): its sphere where the sphere touches a
+    geom of the link, the geom it sinks deepest into, and otherwise, of the deepest points of its two edges in the geoms
+    of the link (see 'func_rod_rigid_contact_search'), the one pressing it deepest, its penetration weighted by the
+    weight of the vertex in the point along the edge, and one more for each other geom of the link that its move out
+    of the first leaves pressing it. A vertex touching a link keeps that contact whatever the edges next to it do: the
+    rim of a geom across an edge is held by the vertices whose spheres miss it, and a vertex squeezed between two pads
+    keeps both faces rather than trading one for the rim, over which the rod would roll out of the grip. A point inside
+    an edge is a contact of both vertices where neither sphere touches, each resolving its share of the point (see
+    'func_rod_rigid_contact_share'), so that the two resolve the whole point between them where they move, and the
+    shares change continuously as the point moves along the edge. The contact takes over the anchor of the contact of
+    the vertex with the same geom at the last substep, or else with the same link (see 'RodRigidAnchors'), whichever of
+    its sphere and edges the point was on.
 
     The points of the edges and of the sphere of every vertex are searched in every geom near it in parallel (see
-    RodRigidSlots), each vertex then keeps its contact with each geom, its first contacts in the order of the geoms, and
-    the contacts kept are evaluated again in parallel, so that the gradient flows through their evaluations alone. A
-    vertex touching more geoms than it keeps contacts flags OVERFLOW_ROD_RIGID_CONTACTS in `errno` (see RodErrorCode).
+    RodRigidSlots), each vertex then keeps its contacts with each link, its first contacts in the order of the links,
+    and the contacts kept are evaluated again in parallel, so that the gradient flows through their evaluations alone.
+    A vertex needing more contacts than it keeps flags OVERFLOW_ROD_RIGID_CONTACTS in `errno` (see RodErrorCode).
 
     Each vertex takes the impulses of its contacts alone, as if their points were at the vertex, and its contacts are
     solved together, each impulse non-negative (see 'func_solve_nonnegative'). A vertex pressed by two geoms from
@@ -3838,8 +3840,8 @@ def func_project_rod_rigid_normal(
     meeting at the sphere of a vertex take the impulses of two free bodies.
 
     A point inside an edge that a squeezed vertex leaves to the free vertex of the edge (see
-    'func_rod_rigid_contact_share') is resolved by that vertex's contact with the geom whichever point it holds: where
-    its sphere or its other edge holds the geom, the vertex has no contact at the point, which no impulse would then
+    'func_rod_rigid_contact_share') is resolved by that vertex's contact with the link whichever point it holds: where
+    its sphere or its other edge holds the link, the vertex has no contact at the point, which no impulse would then
     resolve, so that contact resolves the larger of its own share of its penetration and its share of the point's,
     the latter scaled by the cosine of the two normals, as the vertex moving along the normal of its contact takes the
     point out by that cosine. Where the normals part, as for a sphere touching the side of a pad beside the rim the
@@ -3944,7 +3946,7 @@ def func_project_rod_rigid_normal(
                     legacy_coupler_info,
                     collider_config,
                 )
-                _, penetration = func_rod_rigid_contact(
+                normal, penetration = func_rod_rigid_contact(
                     i_v_s,
                     i_v_e,
                     i_g,
@@ -3961,58 +3963,118 @@ def func_project_rod_rigid_normal(
                     sdf_info=sdf_info,
                     legacy_coupler_info=legacy_coupler_info,
                     collider_config=collider_config,
-                    compute_normal=False,
+                    compute_normal=True,
                 )
                 rod_state.rigid_slots.t[i_v, i_gc, i_slot, i_b] = t
                 rod_state.rigid_slots.t_end[i_v, i_gc, i_slot, i_b] = t_end
                 rod_state.rigid_slots.penetration[i_v, i_gc, i_slot, i_b] = penetration
+                rod_state.rigid_slots.normal[i_v, i_gc, i_slot, i_b] = normal
 
         for i_v, i_b in qd.ndrange(rod_state.verts.pos.shape[0], rod_state.verts.pos.shape[1]):
             n_contacts = 0
             is_overflow = False
             contact_geom_idx = -1
             penetration_max = gs.qd_float(0.0)
-            for i_gc in range(rod_state.rigid_slots.geoms_idx.shape[0]):
-                if rod_state.rigid_slots.is_near[i_v, i_gc, i_b]:
-                    # The contact of the vertex with the geom: its sphere where it touches, otherwise the edge contact
-                    # pressing it deepest, its penetration weighted by the weight of the vertex in the point
-                    is_found = False
-                    penetration_share_max = gs.qd_float(0.0)
-                    contact_verts_idx = qd.Vector([i_v, i_v], dt=gs.qd_int)
-                    contact_t = gs.qd_float(0.0)
-                    contact_t_end = gs.qd_float(0.0)
-                    for i_slot in qd.static(range(3)):
-                        i_v_s, i_v_e = i_v, i_v
-                        if qd.static(i_slot < 2):
-                            i_e = rod_info.verts.edges_idx[i_v][i_slot]
-                            if i_e >= 0:
-                                edge_verts_idx = rod_info.edges.verts_idx[i_e]
-                                i_v_s, i_v_e = edge_verts_idx[0], edge_verts_idx[1]
-                        t = rod_state.rigid_slots.t[i_v, i_gc, i_slot, i_b]
-                        penetration = rod_state.rigid_slots.penetration[i_v, i_gc, i_slot, i_b]
-                        weight = 1.0 - t if i_v == i_v_s else t
-                        if penetration > 0.0:
-                            if weight >= 0.5 and penetration > penetration_max:
-                                penetration_max = penetration
-                                contact_geom_idx = rod_state.rigid_slots.geoms_idx[i_gc]
-                            is_chosen = weight * penetration > penetration_share_max
-                            # The sphere comes last among the slots
-                            if qd.static(i_slot == 2):
-                                is_chosen = True
-                            if is_chosen:
-                                is_found = True
-                                penetration_share_max = weight * penetration
-                                contact_verts_idx = qd.Vector([i_v_s, i_v_e], dt=gs.qd_int)
-                                contact_t = t
-                                contact_t_end = rod_state.rigid_slots.t_end[i_v, i_gc, i_slot, i_b]
-                    if is_found and n_contacts < N_CONTACTS_MAX:
-                        rod_state.rigid_contacts.geom_idx[i_v, n_contacts, i_b] = rod_state.rigid_slots.geoms_idx[i_gc]
-                        rod_state.rigid_contacts.verts_idx[i_v, n_contacts, i_b] = contact_verts_idx
-                        rod_state.rigid_contacts.t[i_v, n_contacts, i_b] = contact_t
-                        rod_state.rigid_contacts.t_end[i_v, n_contacts, i_b] = contact_t_end
-                        n_contacts += 1
-                    elif is_found:
-                        is_overflow = True
+            # The geom, link, share of penetration and normal of each contact kept, which the later passes read
+            contacts_geom_idx = qd.Vector.zero(gs.qd_int, N_CONTACTS_MAX)
+            contacts_link_idx = qd.Vector.zero(gs.qd_int, N_CONTACTS_MAX)
+            contacts_penetration_share = qd.Vector.zero(gs.qd_float, N_CONTACTS_MAX)
+            contacts_normal = qd.Matrix.zero(gs.qd_float, N_CONTACTS_MAX, 3)
+            # Each pass keeps at most one more contact per link, the geoms of a link being consecutive (see
+            # 'RodRigidSlots.geoms_idx'): the first one its contact with each link, each later one, among the contacts
+            # with the link the earlier ones leave pressing the vertex, the one it would keep (see 'RodRigidContacts').
+            # A single contact per link would resolve a groove narrower than the rod one wall per substep, pushing the
+            # vertex into the other, which drops the rod through a fixed groove and shakes a grooved free link
+            for _ in range(N_CONTACTS_MAX):
+                n_contacts_kept = n_contacts
+                # The link of the geoms visited last, and the contact with it of the pass, which a later geom of the
+                # same link may take over
+                link_idx_last = -1
+                i_c_link = -1
+                is_sphere_link = False
+                penetration_share_link = gs.qd_float(0.0)
+                for i_gc in range(rod_state.rigid_slots.geoms_idx.shape[0]):
+                    if rod_state.rigid_slots.is_near[i_v, i_gc, i_b]:
+                        # The contact of the vertex with the geom: its sphere where it touches, otherwise the edge
+                        # contact pressing it deepest, its penetration weighted by the weight of the vertex in the point
+                        is_found = False
+                        is_sphere = False
+                        penetration_share = gs.qd_float(0.0)
+                        contact_verts_idx = qd.Vector([i_v, i_v], dt=gs.qd_int)
+                        contact_t = gs.qd_float(0.0)
+                        contact_t_end = gs.qd_float(0.0)
+                        contact_normal = qd.Vector.zero(gs.qd_float, 3)
+                        for i_slot in qd.static(range(3)):
+                            i_v_s, i_v_e = i_v, i_v
+                            if qd.static(i_slot < 2):
+                                i_e = rod_info.verts.edges_idx[i_v][i_slot]
+                                if i_e >= 0:
+                                    edge_verts_idx = rod_info.edges.verts_idx[i_e]
+                                    i_v_s, i_v_e = edge_verts_idx[0], edge_verts_idx[1]
+                            t = rod_state.rigid_slots.t[i_v, i_gc, i_slot, i_b]
+                            penetration = rod_state.rigid_slots.penetration[i_v, i_gc, i_slot, i_b]
+                            weight = 1.0 - t if i_v == i_v_s else t
+                            if penetration > 0.0:
+                                if weight >= 0.5 and penetration > penetration_max:
+                                    penetration_max = penetration
+                                    contact_geom_idx = rod_state.rigid_slots.geoms_idx[i_gc]
+                                is_chosen = weight * penetration > penetration_share
+                                # The sphere comes last among the slots
+                                if qd.static(i_slot == 2):
+                                    is_chosen = True
+                                if is_chosen:
+                                    is_found = True
+                                    is_sphere = i_slot == 2
+                                    penetration_share = weight * penetration
+                                    contact_verts_idx = qd.Vector([i_v_s, i_v_e], dt=gs.qd_int)
+                                    contact_t = t
+                                    contact_t_end = rod_state.rigid_slots.t_end[i_v, i_gc, i_slot, i_b]
+                                    contact_normal = rod_state.rigid_slots.normal[i_v, i_gc, i_slot, i_b]
+                        if is_found:
+                            i_g = rod_state.rigid_slots.geoms_idx[i_gc]
+                            i_l = geoms_info.link_idx[i_g]
+                            if i_l != link_idx_last:
+                                link_idx_last = i_l
+                                i_c_link = -1
+                            # A contact the earlier passes kept with the link takes this one out of the geom where its
+                            # move out along its own normal covers it
+                            is_pressing = True
+                            for i_c in qd.static(range(N_CONTACTS_MAX)):
+                                if i_c < n_contacts_kept and contacts_link_idx[i_c] == i_l:
+                                    normal_kept = qd.Vector(
+                                        [contacts_normal[i_c, 0], contacts_normal[i_c, 1], contacts_normal[i_c, 2]]
+                                    )
+                                    if contacts_geom_idx[i_c] == i_g or penetration_share <= contacts_penetration_share[
+                                        i_c
+                                    ] * normal_kept.dot(contact_normal):
+                                        is_pressing = False
+                            # The same choice over the geoms of the link as over the slots of a geom: the sphere where
+                            # it touches one, the geom it sinks deepest into, otherwise the deepest edge contact
+                            is_kept = is_pressing and (
+                                i_c_link < 0
+                                or (is_sphere and not is_sphere_link)
+                                or (is_sphere == is_sphere_link and penetration_share > penetration_share_link)
+                            )
+                            if is_kept and i_c_link < 0 and n_contacts >= N_CONTACTS_MAX:
+                                is_kept = False
+                                is_overflow = True
+                            if is_kept:
+                                if i_c_link < 0:
+                                    i_c_link = n_contacts
+                                    n_contacts += 1
+                                rod_state.rigid_contacts.geom_idx[i_v, i_c_link, i_b] = i_g
+                                rod_state.rigid_contacts.verts_idx[i_v, i_c_link, i_b] = contact_verts_idx
+                                rod_state.rigid_contacts.t[i_v, i_c_link, i_b] = contact_t
+                                rod_state.rigid_contacts.t_end[i_v, i_c_link, i_b] = contact_t_end
+                                is_sphere_link = is_sphere
+                                penetration_share_link = penetration_share
+                                for i_c in qd.static(range(N_CONTACTS_MAX)):
+                                    if i_c == i_c_link:
+                                        contacts_geom_idx[i_c] = i_g
+                                        contacts_link_idx[i_c] = i_l
+                                        contacts_penetration_share[i_c] = penetration_share
+                                        for k in qd.static(range(3)):
+                                            contacts_normal[i_c, k] = contact_normal[k]
             rod_state.rigid_contacts.n_contacts[i_v, i_b] = n_contacts
             if is_overflow:
                 errno[i_b] = errno[i_b] | RodErrorCode.OVERFLOW_ROD_RIGID_CONTACTS
@@ -4065,12 +4127,16 @@ def func_project_rod_rigid_normal(
                     rod_state.rigid_contacts.inv_mass_link[i_v, i_c, i_b] = func_link_inverse_mass_bound(
                         i_l, i_b, pos, normal, links_state, links_info, rigid_config
                     )
-                # The point of the geom the vertex sticks to, the one the vertex started the substep at for a new contact
+                # The point of the link the vertex sticks to, where the vertex started the substep for a new contact
                 pos_prev = rod_state.verts.pos_prev[i_v, i_b]
                 anchor = pos_prev + func_vel_at_point(i_l, i_b, pos_prev, links_state) * (rod_info.substep_dt[None])
+                is_geom_anchored = False
                 for i_a in qd.static(range(N_CONTACTS_MAX)):
                     if i_a < rod_state.rigid_anchors.n_anchors[i_v, i_b]:
-                        if rod_state.rigid_anchors.geom_idx[i_v, i_a, i_b] == i_g:
+                        i_g_a = rod_state.rigid_anchors.geom_idx[i_v, i_a, i_b]
+                        is_same_geom = i_g_a == i_g
+                        if is_same_geom or (not is_geom_anchored and geoms_info.link_idx[i_g_a] == i_l):
+                            is_geom_anchored = is_geom_anchored or is_same_geom
                             anchor = qd_transform_by_trans_quat(
                                 rod_state.rigid_anchors.pos[i_v, i_a, i_b],
                                 links_state.pos[i_l, i_b],
@@ -4138,7 +4204,7 @@ def func_project_rod_rigid_normal(
                                     rod_state.rigid_contacts.normal[i_v, j_c, i_b]
                                 )
                 # The point inside an edge that a squeezed neighbour leaves to the vertex is resolved by the contact of the
-                # vertex with its geom, whichever point of the vertex holds the geom (see the docstring)
+                # vertex with its link, whichever point of the vertex holds the link (see the docstring)
                 if not is_squeezed:
                     for i_slot in qd.static(range(2)):
                         i_e = rod_info.verts.edges_idx[i_v][i_slot]
@@ -4155,10 +4221,12 @@ def func_project_rod_rigid_normal(
                                         # A point of the edge the two vertices share, which the neighbour leaves to the
                                         # vertex
                                         if verts_idx_n[0] == i_v or verts_idx_n[1] == i_v:
+                                            i_g_n = rod_state.rigid_contacts.geom_idx[i_v_n, i_c_n, i_b]
+                                            i_l_n = geoms_info.link_idx[i_g_n]
                                             for i_c in qd.static(range(N_CONTACTS_MAX)):
                                                 if i_c < n_contacts:
                                                     i_g = rod_state.rigid_contacts.geom_idx[i_v, i_c, i_b]
-                                                    if i_g == rod_state.rigid_contacts.geom_idx[i_v_n, i_c_n, i_b]:
+                                                    if geoms_info.link_idx[i_g] == i_l_n:
                                                         t_n = rod_state.rigid_contacts.t[i_v_n, i_c_n, i_b]
                                                         # The contact moves the point along its own normal, which takes
                                                         # the point out by the cosine of their normals
@@ -4375,17 +4443,18 @@ def func_project_rod_rigid_friction(
 ):
     """Compute the friction of the contacts of the rods with the rigid geoms, and apply the reaction to the links.
 
-    The contacts are those 'kernel_project_rod_rigid_normal' kept, one per vertex and geom, whose impulses act on the
-    vertex alone. A contact slips and sticks where its impulse acts, at the vertex: the slip of the vertex relative to
-    the geom over the substep, its normal correction included, is cancelled by a tangential impulse on the rod and the
-    opposite one on the link, the contacts of a vertex in turn (Gauss-Seidel, each seeing the moves of the vertex by
-    the others), each bounded by the friction coefficient of its geom ('coup_friction') times its normal impulse. A
-    vertex squeezed from two sides thus holds against twice the friction of one, and no combination of contacts moves
-    the rod further than their bounds allow. The link takes the opposite of the normal and tangential impulses of the
-    contact over the substep, as a force on the surface of the rod next to the vertex, where the rod takes them: the rod
-    and the link exchange momentum, and the angular momentum about the normal of the contact that the friction of the
-    vertices carries. The force acts a radius from the vertex, along the normal, so that the friction also turns the
-    link about the tangent of the surface, which the rod, its vertices bearing no torque, does not take.
+    The contacts are those 'kernel_project_rod_rigid_normal' kept, about one per vertex and link (see
+    'RodRigidContacts'), whose impulses act on the vertex alone. A contact slips and sticks where its impulse acts, at
+    the vertex: the slip of the vertex relative to the geom over the substep, its normal correction included, is
+    cancelled by a tangential impulse on the rod and the opposite one on the link, the contacts of a vertex in turn
+    (Gauss-Seidel, each seeing the moves of the vertex by the others), each bounded by the friction coefficient of its
+    geom ('coup_friction') times its normal impulse. A vertex squeezed from two sides thus holds against twice the
+    friction of one, and no combination of contacts moves the rod further than their bounds allow. The link takes the
+    opposite of the normal and tangential impulses of the contact over the substep, as a force on the surface of the rod
+    next to the vertex, where the rod takes them: the rod and the link exchange momentum, and the angular momentum about
+    the normal of the contact that the friction of the vertices carries. The force acts a radius from the vertex, along
+    the normal, so that the friction also turns the link about the tangent of the surface, which the rod, its vertices
+    bearing no torque, does not take.
 
     Friction at the vertices also acts against a rod turning in place on a geom about the normal of a contact inside one
     of its edges, which a single point of contact would let it do freely: the two vertices of the edge slip in
@@ -4397,8 +4466,9 @@ def func_project_rod_rigid_friction(
     its velocity, within what Coulomb's bound leaves of the normal corrections of the contact, impulse and move out of
     the geoms together; beyond it the contact slides, and sticks where the vertex is left. The bound of the inverse
     mass of a link held by its joints overestimates how far it moves, so that the impulses leave some slip, which would
-    otherwise accumulate into a creep of the rod out of a grip. The anchor belongs to the vertex and the geom, so that a
-    contact keeps it while its point moves between the sphere of the vertex and its edges, or along an edge.
+    otherwise accumulate into a creep of the rod out of a grip. The anchor belongs to the vertex and the geom, and
+    passes to another geom of its link, so that a contact keeps it while its point moves between the sphere of the
+    vertex and its edges, along an edge, or from one geom of the link to another.
 
     The reactions add to the links exactly with `is_deterministic` (see RodConfig and func_add_external_wrench), which
     opts the links of a scene coupling them with the rods in to exact sums (see 'cfrc_external_sums' in LinksState).

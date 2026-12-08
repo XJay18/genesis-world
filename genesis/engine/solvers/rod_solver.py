@@ -54,7 +54,7 @@ class RodErrorCode(ErrorCode):
 
     INVALID_VERTEX_NAN = auto()
     OVERFLOW_ROD_CANDIDATES = auto()
-    # A vertex touching more rigid geoms at once than it keeps contacts with (see RodRigidContacts)
+    # A vertex needing more contacts with the rigid geoms at once than it keeps (see RodRigidContacts)
     OVERFLOW_ROD_RIGID_CONTACTS = auto()
 
 
@@ -339,7 +339,7 @@ class RodBroadphase(Data, kind=DataKind.SCRATCH):
     n_envs_fallback: qd.Tensor = field(int, shape=(), labels=ROD_BROADPHASE)
 
 
-# The most contacts with the rigid geoms a vertex of the rods takes, one per geom (see 'RodRigidContacts')
+# The most contacts with the rigid geoms a vertex of the rods takes, about one per link (see 'RodRigidContacts')
 ROD_RIGID_CONTACTS_PER_VERT = 4
 
 
@@ -347,12 +347,18 @@ class RodRigidContacts(Data, kind=DataKind.SCRATCH, shape=(ROD_VERTS, ROD_RIGID_
     """The contacts of each free vertex of the rods with the rigid geoms that need coupling in each environment, found
     once per substep (see 'kernel_project_rod_rigid_normal' in legacy_coupler.py).
 
-    A vertex has at most one contact with each geom: the sphere of the vertex where it touches the geom, and otherwise,
-    of the deepest points of the capsules of its two edges in the geom, the one pressing the vertex deepest, its
-    penetration weighted by the weight of the vertex in its point along the edge. A point inside an edge is thus a
-    contact of the vertices of the edge whose spheres miss the geom, each resolving its share of it (see
-    'func_rod_rigid_contact_share' in legacy_coupler.py), and no vertex owns it. A vertex keeps its first contacts, the
-    geoms in their order. One touching more geoms at once raises OVERFLOW_ROD_RIGID_CONTACTS (see RodErrorCode).
+    A vertex has one contact with each link it touches, on one of its geoms: the sphere of the vertex where it touches a
+    geom of the link, the geom it sinks deepest into, and otherwise, of the deepest points of the capsules of its two
+    edges in the geoms of the link, the one pressing the vertex deepest, its penetration weighted by the weight of the
+    vertex in its point along the edge. Another geom of the link adds a contact, chosen among the geoms left the same
+    way, where the move of the vertex out of the contacts kept with the link along their normals leaves it pressed into
+    that geom: its weighted penetration exceeds the one of each of them times the cosine of their normals, as for the
+    two walls of a groove narrower than the rod. The pieces of a link pressing a vertex from one side (the convex parts
+    of a concave mesh, boxes side by side) thus make one contact, and a link of one geom the contact of the vertex with
+    that geom. A point inside an edge is a contact of the vertices of the edge whose spheres miss the link, each
+    resolving its share of it (see 'func_rod_rigid_contact_share' in legacy_coupler.py), and no vertex owns it. A vertex
+    keeps its first contacts, the links in their order, then the added ones. One needing more contacts at once raises
+    OVERFLOW_ROD_RIGID_CONTACTS (see RodErrorCode).
     """
 
     n_contacts: qd.Tensor = field(int, shape=(ROD_VERTS, ENVS))
@@ -396,13 +402,14 @@ class RodRigidContacts(Data, kind=DataKind.SCRATCH, shape=(ROD_VERTS, ROD_RIGID_
 class RodRigidSlots(Data, kind=DataKind.SCRATCH, shape=(ROD_VERTS, ROD_RIGID_GEOMS, 3, ENVS)):
     """The points of the two edges and of the sphere of each free vertex of the rods in each rigid geom near it that
     needs coupling, in each environment, found once per substep in parallel, of which each vertex keeps one contact per
-    geom (see 'kernel_project_rod_rigid_normal' in legacy_coupler.py).
+    link (see 'kernel_project_rod_rigid_normal' in legacy_coupler.py).
 
     The search only compares values, so its parameters carry no gradient: the contacts kept are evaluated again at them
     (see RodRigidContacts).
     """
 
-    # The rigid geoms that need coupling, in their order
+    # The rigid geoms that need coupling, in their order, those of a link consecutive, which the contacts of a vertex
+    # with the link rely on (see 'RodRigidContacts')
     geoms_idx: qd.Tensor = field(int, shape=(ROD_RIGID_GEOMS,), kind=DataKind.CONSTANT)
     # Whether the geom may reach the capsules of the edges of the vertex (see 'func_is_geom_near_rod_vertex' in
     # legacy_coupler.py), the slots being searched only then
@@ -420,16 +427,20 @@ class RodRigidSlots(Data, kind=DataKind.SCRATCH, shape=(ROD_VERTS, ROD_RIGID_GEO
     t: qd.Tensor = field(float)
     t_end: qd.Tensor = field(float)
     penetration: qd.Tensor = field(float)
+    # The outward normal of the geom at the point of the slot, which decides whether a geom adds a contact with its
+    # link (see 'RodRigidContacts')
+    normal: qd.Tensor = field((float, 3))
 
 
 class RodRigidAnchors(Data, kind=DataKind.STATE, shape=(ROD_VERTS, ROD_RIGID_CONTACTS_PER_VERT, ENVS)):
     """The points of the rigid geoms the contacts of each free vertex of the rods stick to in each environment, from one
     substep to the next (see 'kernel_project_rod_rigid_friction' in legacy_coupler.py).
 
-    The contact of a vertex with a geom sticks to the point of the geom the vertex was at when it last slid or
-    started touching the geom, so that the friction cancels the slip it accumulates while it sticks, and not only that
-    of the last substep. The contact of the vertex with the same geom at a later substep takes it over, whether its
-    point is the sphere of the vertex or a point of either of its edges.
+    The contact of a vertex with a link sticks to the point of the link the vertex was at when it last slid or
+    started touching the link, so that the friction cancels the slip it accumulates while it sticks, and not only that
+    of the last substep. The contact of the vertex with the same geom at a later substep takes it over, and otherwise
+    a contact with another geom of the same link, whether its point is the sphere of the vertex or a point of either
+    of its edges: the anchor stays with the link as the contact moves from one of its geoms to another.
     """
 
     n_anchors: qd.Tensor = field(int, shape=(ROD_VERTS, ENVS))
@@ -2189,9 +2200,10 @@ class RodSolver(GravityMixin, TimeBasedMixin, Solver):
                     "it. Please increase the value of RodOptions' option 'multiplier_contact_candidates'."
                 ),
                 RodErrorCode.OVERFLOW_ROD_RIGID_CONTACTS: lambda: (
-                    f"A vertex of the rods touches more than {ROD_RIGID_CONTACTS_PER_VERT} rigid geoms that need "
-                    "coupling at once, the most contacts a vertex resolves. Please keep fewer coupled geoms "
-                    "overlapping at any point a rod reaches."
+                    f"A vertex of the rods needs more than {ROD_RIGID_CONTACTS_PER_VERT} contacts with the rigid geoms "
+                    "that need coupling at once, the most a vertex resolves: one per link it touches, and one more per "
+                    "geom of a link pressing it from another side. Please keep fewer coupled links overlapping at any "
+                    "point a rod reaches."
                 ),
             },
         )
