@@ -15,20 +15,21 @@ pytestmark = [pytest.mark.precision("64")]
 @pytest.mark.required
 @pytest.mark.parametrize("backend", [gs.cpu, gs.gpu])
 @pytest.mark.parametrize(
-    "case",
+    "case, pad_n_boxes",
     [
-        "constrained",
-        "inextensible",
-        "contact",
-        "contact_broadphase",
-        "contact_stale",
-        "contact_rest",
-        "plane",
-        "box",
-        "free_box",
-        "pressed_box",
-        "post",
-        "squeeze",
+        ("constrained", 1),
+        ("inextensible", 1),
+        ("contact", 1),
+        ("contact_broadphase", 1),
+        ("contact_stale", 1),
+        ("contact_rest", 1),
+        ("plane", 1),
+        ("box", 1),
+        ("free_box", 1),
+        ("pressed_box", 1),
+        ("post", 1),
+        ("squeeze", 1),
+        ("squeeze_boxes", 3),
     ],
 )
 def test_initial_state_and_stiffness_grad_matches_fd(case, backend, two_pad_gripper, show_viewer):
@@ -99,9 +100,9 @@ def test_initial_state_and_stiffness_grad_matches_fd(case, backend, two_pad_grip
                 coup_friction=0.3,
             ),
         )
-    if case == "squeeze":
+    if case in ("squeeze", "squeeze_boxes"):
         # Two pads squeezing the middle of the rod with a constant force while they lift it, each taking the reaction of
-        # the contacts that press the rod against the other
+        # the contacts that press the rod against the other, as one box or as three boxes overlapping into its shape
         gripper = scene.add_entity(
             morph=gs.morphs.MJCF(
                 file=two_pad_gripper,
@@ -153,6 +154,7 @@ def test_initial_state_and_stiffness_grad_matches_fd(case, backend, two_pad_grip
         "pressed_box": (-0.5 * length, 0.0, 0.025),
         "post": (-0.5 * length, 0.0, 0.2 + 0.0075 + 0.005 + 1e-4),
         "squeeze": (-0.5 * length, 0.0, 0.3),
+        "squeeze_boxes": (-0.5 * length, 0.0, 0.3),
     }.get(case, (0.0, 0.0, 0.5))
     rod = scene.add_entity(
         morph=gs.morphs.ParameterizedRod(
@@ -182,7 +184,7 @@ def test_initial_state_and_stiffness_grad_matches_fd(case, backend, two_pad_grip
         inputs["vel"][:, 0] += 0.3
     if case in ("free_box", "pressed_box"):
         box_weights = torch.tensor(rng.standard_normal(3), dtype=gs.tc_float, device=gs.device)
-    if case == "squeeze":
+    if case in ("squeeze", "squeeze_boxes"):
         lift_dof = gripper.get_joint("lift").dofs_idx_local
         pads_dof = [gripper.get_joint(name).dofs_idx_local[0] for name in ("left_close", "right_close")]
 
@@ -193,7 +195,7 @@ def test_initial_state_and_stiffness_grad_matches_fd(case, backend, two_pad_grip
             rod.set_vertex_constraints([0, 1], target_poss=rod.init_positions[:2])
         if case == "inextensible":
             rod.set_verts_fixed(True, [0, 1])
-        if case == "squeeze":
+        if case in ("squeeze", "squeeze_boxes"):
             # The pads start 0.1 mm off the rod
             gripper.set_dofs_position(0.0099, pads_dof)
             gripper.control_dofs_force(5.0, pads_dof)
@@ -204,7 +206,7 @@ def test_initial_state_and_stiffness_grad_matches_fd(case, backend, two_pad_grip
         rod.set_stretching_stiffness(K)
         rod.set_twisting_stiffness(G)
         for _ in range(n_steps):
-            if case == "squeeze":
+            if case in ("squeeze", "squeeze_boxes"):
                 gripper.set_dofs_velocity(0.2, lift_dof)
             scene.step()
         loss = (rod.get_verts_pos() * weights).sum() + (rod.get_edges_theta() ** 2).sum()
@@ -230,21 +232,32 @@ def test_initial_state_and_stiffness_grad_matches_fd(case, backend, two_pad_grip
     steps_and_tols = {
         "pos": (1e-8 if is_rod_contact else 1e-7, 5e-5),
         "vel": (
-            {"free_box": 3e-7, "pressed_box": 3e-7, "box": 1e-6, "plane": 1e-6, "post": 2e-7, "squeeze": 5e-6}.get(
-                case, 1e-5
+            {
+                "free_box": 3e-7,
+                "pressed_box": 3e-7,
+                "box": 1e-6,
+                "plane": 1e-6,
+                "post": 2e-7,
+                "squeeze": 5e-6,
+                "squeeze_boxes": 5e-6,
+            }.get(case, 1e-5),
+            {"free_box": 5e-6, "pressed_box": 5e-4, "post": 5e-7, "squeeze": 1e-7, "squeeze_boxes": 2e-7}.get(
+                case, 2e-6
             ),
-            {"free_box": 5e-6, "pressed_box": 5e-4, "post": 5e-7, "squeeze": 1e-7}.get(case, 2e-6),
         ),
         "theta": (3e-5, 2e-8),
         "E": (
             {"free_box": 3e-6, "pressed_box": 3e-6, "box": 1e-5, "plane": 1e-5, "post": 2e-5}.get(case, 1e-4),
-            {"pressed_box": 1e-5, "squeeze": 5e-7}.get(case, 5e-6),
+            {"pressed_box": 1e-5, "squeeze": 5e-7, "squeeze_boxes": 5e-7}.get(case, 5e-6),
         ),
         "K": (1e-3 if case == "inextensible" else 1e-5 if is_rod_contact else 1e-4, 5e-5),
         "G": (3e-4, 5e-6),
     }
     for name, value in inputs.items():
-        if case in ("plane", "box", "free_box", "pressed_box", "post", "squeeze") and name not in ("vel", "E"):
+        if case in ("plane", "box", "free_box", "pressed_box", "post", "squeeze", "squeeze_boxes") and name not in (
+            "vel",
+            "E",
+        ):
             continue
         direction = torch.tensor(rng.standard_normal(value.shape), dtype=gs.tc_float, device=gs.device)
         step, tol = steps_and_tols[name]

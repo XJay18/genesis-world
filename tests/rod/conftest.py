@@ -5,11 +5,19 @@ import pytest
 
 
 @pytest.fixture
-def two_pad_gripper(request):
+def pad_n_boxes():
+    """The number of boxes each pad of 'two_pad_gripper' is made of, 1 by default (set with `parametrize`)."""
+    return 1
+
+
+@pytest.fixture
+def two_pad_gripper(request, pad_n_boxes):
     """A gripper of two box pads facing each other along y, closing on a carriage that slides along z.
 
     The pads are tilted about x by the parameter of the fixture, in degrees (0 by default, set with `indirect=True`), so
     that the normals of their inner faces point down by that angle and their squeeze pushes a rope between them down.
+    Each pad is one link made of 'pad_n_boxes' boxes of the same mass in all, overlapping along x into the shape of the
+    single box, the middle of its face lying in all of them.
     """
     tilt = math.radians(getattr(request, "param", 0.0))
     mjcf = ET.Element("mujoco", model="two_pad_gripper")
@@ -23,7 +31,18 @@ def two_pad_gripper(request):
         pad = ET.SubElement(carriage, "body", name=f"{side}_pad", pos=f"0 {0.02 * sign} 0")
         ET.SubElement(pad, "joint", name=f"{side}_close", type="slide", axis=f"0 {-sign} 0")
         quat = f"{math.cos(0.5 * tilt)} {sign * math.sin(0.5 * tilt)} 0 0"
-        ET.SubElement(pad, "geom", type="box", size="0.015 0.005 0.02", mass="0.1", quat=quat)
+        half_length = 0.015 if pad_n_boxes == 1 else 0.0105
+        for i_box in range(pad_n_boxes):
+            pos_x = (0.015 - half_length) * (2.0 * i_box / max(pad_n_boxes - 1, 1) - 1.0)
+            ET.SubElement(
+                pad,
+                "geom",
+                type="box",
+                size=f"{half_length} 0.005 0.02",
+                pos=f"{pos_x} 0 0",
+                mass=f"{0.1 / pad_n_boxes}",
+                quat=quat,
+            )
     return ET.tostring(mjcf, encoding="unicode")
 
 

@@ -2216,6 +2216,7 @@ def test_rod_rigid_friction_conserves_momentum(show_viewer):
 
 
 @pytest.mark.required
+@pytest.mark.parametrize("pad_n_boxes", [1, 3])
 def test_rod_rigid_grip_holds_twice_the_friction(two_pad_gripper, show_viewer):
     radius, friction, n_steps = 0.01, 0.5, 100
     # The rod pulled out of the grip along its axis by its weight, gravity pointing along it
@@ -2886,6 +2887,7 @@ def test_rod_rigid_friction_holds_rod_between_tilted_pads(two_pad_gripper, reque
 
 
 @pytest.mark.required
+@pytest.mark.parametrize("pad_n_boxes", [1, 3])
 def test_rod_rigid_slow_grip_lifts_rod_from_ground(two_pad_gripper, show_viewer):
     radius, close_speed, lift_speed, max_force = 0.01, 0.05, 0.2, 20.0
     scene = gs.Scene(
