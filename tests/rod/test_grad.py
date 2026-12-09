@@ -804,7 +804,7 @@ def test_mid_rollout_attachment_grad_matches_fd(backend, show_viewer):
     steps_and_tols = {
         "rod_vel": (1e-5, 5e-8),
         "link_vel": (3e-4, 2e-9),
-        "box_vel": (1e-5, 2e-8),
+        "box_vel": (3e-5, 1e-8),
         "E": (1e-3, 1e-7),
     }
     for name, value in inputs.items():
