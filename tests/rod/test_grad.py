@@ -745,7 +745,9 @@ def test_mid_rollout_attachment_grad_matches_fd(backend, show_viewer):
             [0.0, 0.0, 0.3] + 0.1 * rng.standard_normal((n_verts, 3)), dtype=gs.tc_float, device=gs.device
         ),
         link_vel=torch.tensor(0.2 * rng.standard_normal((n_steps, 3)), dtype=gs.tc_float, device=gs.device),
-        box_vel=torch.tensor([0.05, -0.02, 0.3], dtype=gs.tc_float, device=gs.device),
+        # The loss has no kink within 5e-4 of this velocity along the direction of the check, while it has one 6e-6 from
+        # an upward velocity of 0.3
+        box_vel=torch.tensor([0.05, -0.02, 0.31], dtype=gs.tc_float, device=gs.device),
         E=torch.tensor(1e4, dtype=gs.tc_float, device=gs.device),
     )
 
@@ -802,7 +804,7 @@ def test_mid_rollout_attachment_grad_matches_fd(backend, show_viewer):
     steps_and_tols = {
         "rod_vel": (1e-5, 5e-8),
         "link_vel": (3e-4, 2e-9),
-        "box_vel": (1e-6, 5e-8),
+        "box_vel": (1e-5, 2e-8),
         "E": (1e-3, 1e-7),
     }
     for name, value in inputs.items():

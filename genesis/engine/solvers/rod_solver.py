@@ -198,14 +198,18 @@ class RodVertsState(Data, kind=DataKind.STATE, shape=(ROD_VERTS, ENVS)):
 
     pos: qd.Tensor = field((float, 3), grad=True)
     vel: qd.Tensor = field((float, 3), grad=True)
-    # A fixed vertex keeps its position at zero velocity, and its inverse mass is zero in every projection
+    # A fixed vertex keeps its position at zero velocity, and its inverse mass is zero in every projection. A vertex
+    # both fixed and constrained follows its constraint, and is at rest again once released from it.
     is_fixed: qd.Tensor = field(bool)
     # A constrained vertex follows its target, given in the frame of the rigid link 'link_idx', or in the world frame
-    # for -1. It stands at the target from the start of every substep, placed by the pose the rigid solver reached for
-    # the end of the substep, so that the projections and the friction see it move with its link. It moves at the
-    # velocity of the link at the target, at rest for a world-frame target, which only the setter moves, and keeps that
-    # velocity once released. The velocity of the link, rather than the move over the substep, keeps the jump of a
-    # vertex attached to a target away from it out of its velocity.
+    # for -1. Setting the constraint changes neither its position nor its velocity, which it keeps up to the next
+    # substep. It stands at the target from the start of every substep, placed by the pose the rigid solver reached for
+    # the end of the substep, so that the projections and the friction see it move with its link. The jump of a vertex
+    # attached to a target away from it is thus a displacement of its first substep, which the rod-rod friction and the
+    # stretching damping see as a move. It moves at the velocity of the link at the target, at rest for a world-frame
+    # target, which only the setter moves, and keeps that velocity once released, unless it is fixed. The velocity of
+    # the link, rather than the move over the substep, keeps the jump out of its velocity. The setters of the velocity
+    # and of the fixed vertices leave it unchanged.
     is_constrained: qd.Tensor = field(bool)
     link_idx: qd.Tensor = field(int)
     target_pos: qd.Tensor = field((float, 3), grad=True)
@@ -1981,9 +1985,11 @@ def kernel_set_rod_verts_vector(
                     rod_state.verts.pos[i_v, i_b][j] = values[i_b_, i_v_, j]
                     rod_state.verts.pos_prev[i_v, i_b][j] = values[i_b_, i_v_, j]
                 else:
-                    # A fixed vertex keeps its zero velocity, and a constrained one the velocity of its target
-                    if func_is_free(i_v, i_b, rod_state):
-                        rod_state.verts.vel[i_v, i_b][j] = values[i_b_, i_v_, j]
+                    # See 'is_fixed' and 'is_constrained' in RodVertsState
+                    if not rod_state.verts.is_constrained[i_v, i_b]:
+                        rod_state.verts.vel[i_v, i_b][j] = qd.select(
+                            rod_state.verts.is_fixed[i_v, i_b], 0.0, values[i_b_, i_v_, j]
+                        )
 
 
 @qd.kernel(fastcache=True)
@@ -2066,8 +2072,8 @@ def kernel_set_rod_verts_fixed(
         if i_v >= 0:
             i_b = envs_idx[i_b_]
             rod_state.verts.is_fixed[i_v, i_b] = is_fixed[i_b_, i_v_]
-            # A fixed vertex does not move, whatever its velocity was
-            if is_fixed[i_b_, i_v_]:
+            # A fixed vertex does not move, whatever its velocity was (see 'is_fixed' in RodVertsState)
+            if is_fixed[i_b_, i_v_] and not rod_state.verts.is_constrained[i_v, i_b]:
                 rod_state.verts.vel[i_v, i_b] = qd.Vector.zero(gs.qd_float, 3)
 
 
@@ -2099,6 +2105,9 @@ def kernel_set_rod_verts_constraints(
             rod_state.verts.link_idx[i_v, i_b] = link_idx
             for j in qd.static(range(3)):
                 rod_state.verts.target_pos[i_v, i_b][j] = target_pos[i_b_, i_v_, j]
+            # See 'is_fixed' in RodVertsState
+            if not is_constrained and rod_state.verts.is_fixed[i_v, i_b]:
+                rod_state.verts.vel[i_v, i_b] = qd.Vector.zero(gs.qd_float, 3)
 
 
 class RodSolver(GravityMixin, TimeBasedMixin, Solver):
@@ -2574,8 +2583,9 @@ class RodSolver(GravityMixin, TimeBasedMixin, Solver):
         """
         Set the velocity of some vertices of the rods, in m/s (see 'set_verts_pos' for the arguments).
 
-        A fixed vertex keeps its zero velocity and a constrained one the velocity of its target, whatever the value
-        given, so that the rods and the MPM materials it touches see it move as it does (see 'set_vertex_constraints').
+        A free vertex takes the value given. A fixed vertex gets zero velocity whatever the value, and a constrained one
+        keeps its own (see 'is_fixed' and 'is_constrained' in RodVertsState), so that the rods and the MPM materials it
+        touches see it move as it does.
         """
         vel, verts_idx, envs_idx = self._sanitize_io_variables(
             vel, verts_idx, self.n_verts, "verts_idx", envs_idx, (3,), batched_idx=True
@@ -2667,10 +2677,11 @@ class RodSolver(GravityMixin, TimeBasedMixin, Solver):
         """
         Set whether some vertices of the rods are fixed, keeping their position at zero velocity.
 
-        Fixing a vertex sets its velocity to zero, and a vertex released starts at rest. This is part of the state,
-        which a differentiable rollout may change between two steps, and which `scene.reset()` restores as registered:
-        the vertices the morphs fix (see 'RodMixin.fixed'), unless a state was registered since with
-        `scene.reset(state)`. A rod fixed at the same vertices in every rollout takes them from its morph.
+        Fixing a vertex sets its velocity to zero, unless it is constrained (see 'is_fixed' in RodVertsState), and a
+        vertex released starts at rest. This is part of the state, which a differentiable rollout may change between
+        two steps, and which `scene.reset()` restores as registered: the vertices the morphs fix (see
+        'RodMixin.fixed'), unless a state was registered since with `scene.reset(state)`. A rod fixed at the same
+        vertices in every rollout takes them from its morph.
         """
         fixed, verts_idx, envs_idx = self._sanitize_io_variables(
             fixed, verts_idx, self.n_verts, "verts_idx", envs_idx, dtype=gs.tc_bool, batched_idx=True
@@ -2706,9 +2717,8 @@ class RodSolver(GravityMixin, TimeBasedMixin, Solver):
         Constrain some vertices of the rods to target positions, or to follow a rigid link.
 
         A constrained vertex moves with its target from the next substep on, jumping there if it stands elsewhere, at
-        the velocity of the link at the target where it follows one. A target in the world frame stands still between
-        two calls of this setter, which places the vertex there at rest. A vertex released by
-        'remove_vertex_constraints' keeps its velocity, so that a rod let go by a moving link flies on.
+        the velocity of the link at the target where it follows one. A vertex released by 'remove_vertex_constraints'
+        keeps its velocity, so that a rod let go by a moving link flies on (see 'is_constrained' in RodVertsState).
 
         The constraints are part of the state: a differentiable rollout may attach or release vertices between two
         steps, its gradient flowing back to the targets, the vertex positions and the link pose and velocity they are
