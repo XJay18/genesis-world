@@ -1994,18 +1994,36 @@ def kernel_set_rod_verts_vector(
 
 
 @qd.kernel(fastcache=True)
-def kernel_transport_rod_frames(envs_idx: qd.types.ndarray(), rod_state: RodState, rod_info: RodInfo):
-    """Carry the reference frames of the edges to their current tangents, from the tangents the frames belong to."""
+def kernel_transport_rod_frames(
+    verts_idx: qd.types.ndarray(),
+    envs_idx: qd.types.ndarray(),
+    verts_set: qd.types.ndarray(),
+    rod_state: RodState,
+    rod_info: RodInfo,
+):
+    """Carry the reference frames of the edges of the vertices set (see 'kernel_set_rod_verts_vector') to their current
+    tangents, from the tangents the frames belong to, the other edges keeping theirs. `verts_set` is an empty mask of
+    the vertices per environment of `envs_idx`, which the kernel fills."""
+    for i_v_, i_b_ in qd.ndrange(verts_idx.shape[1], envs_idx.shape[0]):
+        i_v = verts_idx[i_b_, i_v_]
+        if i_v >= 0:
+            verts_set[i_b_, i_v] = True
     for i_e, i_b_ in qd.ndrange(
         rod_state.edges.theta.shape[0], envs_idx.shape[0], axes=qd.static(eoa(rod_state.edges.theta))
     ):
         i_b = envs_idx[i_b_]
         i_v_s, i_v_e = rod_info.edges.verts_idx[i_e]
         d1_ref, d2_ref = rod_state.edges.d1_ref[i_e, i_b], rod_state.edges.d2_ref[i_e, i_b]
-        t_prev = d1_ref.cross(d2_ref).normalized()
-        t_next = (rod_state.verts.pos[i_v_e, i_b] - rod_state.verts.pos[i_v_s, i_b]).normalized()
-        rod_state.edges.d1_ref_next[i_e, i_b] = func_parallel_transport(t_prev, t_next, d1_ref, rod_info.EPS[None])
-        rod_state.edges.d2_ref_next[i_e, i_b] = func_parallel_transport(t_prev, t_next, d2_ref, rod_info.EPS[None])
+        d1_ref_next, d2_ref_next = d1_ref, d2_ref
+        # The transport of a frame to the tangent it belongs to is the identity up to the rounding only, which would
+        # otherwise move the frames of every rod by their rounding each time one is set
+        if verts_set[i_b_, i_v_s] or verts_set[i_b_, i_v_e]:
+            t_prev = d1_ref.cross(d2_ref).normalized()
+            t_next = (rod_state.verts.pos[i_v_e, i_b] - rod_state.verts.pos[i_v_s, i_b]).normalized()
+            d1_ref_next = func_parallel_transport(t_prev, t_next, d1_ref, rod_info.EPS[None])
+            d2_ref_next = func_parallel_transport(t_prev, t_next, d2_ref, rod_info.EPS[None])
+        rod_state.edges.d1_ref_next[i_e, i_b] = d1_ref_next
+        rod_state.edges.d2_ref_next[i_e, i_b] = d2_ref_next
 
 
 @qd.kernel(fastcache=True)
@@ -2551,9 +2569,9 @@ class RodSolver(GravityMixin, TimeBasedMixin, Solver):
         """
         Set the position of some vertices of the rods.
 
-        The reference frames of the edges follow their new tangents by parallel transport, so that the twist of the
-        rods is preserved. A vertex moved on a rigid geom sticks to it where it lands, its friction forgetting where it
-        stuck before.
+        The reference frames of the edges of the vertices set follow their new tangents by parallel transport, so that
+        the twist of the rods is preserved, and the other edges keep theirs. A vertex moved on a rigid geom sticks to
+        it where it lands, its friction forgetting where it stuck before.
 
         Parameters
         ----------
@@ -2569,7 +2587,8 @@ class RodSolver(GravityMixin, TimeBasedMixin, Solver):
             pos, verts_idx, self.n_verts, "verts_idx", envs_idx, (3,), batched_idx=True
         )
         kernel_set_rod_verts_vector(verts_idx, envs_idx, pos, self.rod_state, self.rod_config, is_pos=True)
-        kernel_transport_rod_frames(envs_idx, self.rod_state, self.rod_info)
+        verts_set = torch.zeros((len(envs_idx), self.n_verts), dtype=gs.tc_bool, device=gs.device)
+        kernel_transport_rod_frames(verts_idx, envs_idx, verts_set, self.rod_state, self.rod_info)
         kernel_commit_rod_frames(envs_idx, self.rod_state)
         self.clear_errno(envs_idx)
 
