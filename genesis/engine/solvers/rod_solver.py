@@ -154,8 +154,10 @@ class RodInfo(Data):
     edge_pairs_idx: qd.Tensor = field((int, 2), shape=(ROD_EDGE_PAIRS,), kind=DataKind.CONSTANT, labels=ROD_ALL_PAIRS)
     gravity: qd.Tensor = field((float, 3), shape=(ENVS,), kind=DataKind.INFO)
     substep_dt: qd.Tensor = field(float, shape=(), kind=DataKind.CONSTANT)
-    # The factor of the inverse masses in the denominator of the first projection of the stretching of a substep, 2
-    # where each vertex averages the corrections of its two edges, 1 otherwise (see RodData)
+    # The factor of the inverse masses 'w' in the denominator of the first projection of the stretching of a substep, 1
+    # or 2 (see RodData and 'func_gather_stretching'). At 2 it shrinks the steps of the edges by ((1 + g) w + a) /
+    # (2 (1 + g) w + a), to half at zero compliance where each vertex averages the corrections of its two edges, and the
+    # projection contracts every mode of the stretch along a rod without reversing it, whatever the masses
     first_stretching_inv_mass_scale: qd.Tensor = field(float, shape=(), kind=DataKind.CONSTANT)
     # The edges of a rod closer than this many edges do not collide (see 'RodOptions.adjacent_gap'), and the margin of
     # the broadphase, how far the vertices of an environment may move over the projections of a substep before the
@@ -510,13 +512,13 @@ class RodData(Data):
                 rod_info=dict(
                     substep_dt=solver._substep_dt,
                     # A projection of the stretching moves each vertex by the full corrections of both its edges, which
-                    # overshoots the mode of the stretch alternating along a rod: it flips sign at each projection, so
-                    # that an odd count leaves it reversed and the next substep amplifies it, past the stability of the
-                    # rods wherever the projections leave much of it (an inextensible rod, a stiff extensible one at a
-                    # long substep). A projection averaging the corrections of the two edges of each vertex flips the
-                    # sign of no mode, whatever the masses, so that an odd count makes one of them and ends on an even
-                    # count of flips.
-                    first_stretching_inv_mass_scale=2.0 if options.n_pbd_iters % 2 == 1 else 1.0,
+                    # overshoots the mode of the stretch alternating along a rod and reverses it. An odd count of them
+                    # leaves that mode reversed at the end of a substep and the next substep amplifies it, past the
+                    # stability of the rods wherever the projections leave much of it (an inextensible rod, a stiff
+                    # extensible one at a long substep). The first projection of an odd count takes the factor 2, which
+                    # reverses no mode (see RodInfo), and leaves an even count of plain ones, so that no mode ends a
+                    # substep reversed.
+                    first_stretching_inv_mass_scale=2.0 if solver._n_pbd_iters % 2 == 1 else 1.0,
                     damping=options.damping,
                     angular_damping=options.angular_damping,
                     EPS=gs.EPS,
@@ -1092,8 +1094,8 @@ def func_gather_stretching(
     squared substep and 'g = eta / (K dt)' its damping, 'K' and 'eta' being the stretching stiffness and damping of the
     rod, 'A' its cross-section and 'l' the rest length of the edge. An inextensible rod takes zero compliance and zero
     damping, which projects the edge onto its rest length. Each edge splits the correction between its two vertices in
-    proportion to their inverse masses. `inv_mass_scale` multiplies 'w' in the denominator, 2 making each vertex average
-    the corrections of its two edges (see 'first_stretching_inv_mass_scale' in RodInfo).
+    proportion to their inverse masses. `inv_mass_scale` multiplies 'w' in the denominator (see
+    'first_stretching_inv_mass_scale' in RodInfo).
     """
     dp = qd.Vector.zero(gs.qd_float, 3)
     for i_slot in qd.static(range(2)):
