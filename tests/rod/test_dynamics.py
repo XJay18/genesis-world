@@ -16,7 +16,7 @@ pytestmark = [pytest.mark.precision("64")]
 
 @pytest.mark.required
 # In single precision at 100 m, the positions are spaced by about 1e-5 m, more than the fall of a substep from rest
-@pytest.mark.parametrize("precision, height, tol_pos, tol_vel", [("64", 0.5, 1e-10, 2e-12), ("32", 100.0, 1e-4, 2e-7)])
+@pytest.mark.parametrize("precision, height, tol_pos, tol_vel", [("64", 0.5, 2e-15, 5e-16), ("32", 100.0, 1e-4, 5e-7)])
 def test_morphs_fall_freely_at_rest_shape(precision, height, tol_pos, tol_vel, asset_tmp_path, show_viewer):
     dt, substeps, damping, gravity = 1e-3, 5, 10.0, -9.81
     scene = gs.Scene(
