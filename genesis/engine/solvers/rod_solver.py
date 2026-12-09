@@ -55,7 +55,7 @@ class RodErrorCode(ErrorCode):
 
     INVALID_VERTEX_NAN = auto()
     OVERFLOW_ROD_CANDIDATES = auto()
-    # A vertex needing more contacts with the rigid geoms at once than it keeps (see RodRigidContacts)
+    # A vertex touching more links of the rigid geoms at once than it keeps contacts (see RodRigidContacts)
     OVERFLOW_ROD_RIGID_CONTACTS = auto()
 
 
@@ -373,8 +373,10 @@ class RodRigidContacts(Data, kind=DataKind.SCRATCH, shape=(ROD_VERTS, ROD_RIGID_
     of a concave mesh, boxes side by side) thus make one contact, and a link of one geom the contact of the vertex with
     that geom. A point inside an edge is a contact of the vertices of the edge whose spheres miss the link, each
     resolving its share of it (see 'func_rod_rigid_contact_share' in legacy_coupler.py), and no vertex owns it. A vertex
-    keeps its first contacts, the links in their order, then the added ones. One needing more contacts at once raises
-    OVERFLOW_ROD_RIGID_CONTACTS (see RodErrorCode).
+    keeps its first contacts, the links in their order, then the added ones while it has room. A vertex touching more
+    links than it has room for raises OVERFLOW_ROD_RIGID_CONTACTS (see RodErrorCode). An added contact without room is
+    dropped instead: the vertex can then stay inside that geom by up to its penetration, the contacts kept with the link
+    pushing it out of the others alone.
     """
 
     n_contacts: qd.Tensor = field(int, shape=(ROD_VERTS, ENVS))
@@ -2247,10 +2249,9 @@ class RodSolver(GravityMixin, TimeBasedMixin, Solver):
                     "it. Please increase the value of RodOptions' option 'multiplier_contact_candidates'."
                 ),
                 RodErrorCode.OVERFLOW_ROD_RIGID_CONTACTS: lambda: (
-                    f"A vertex of the rods needs more than {ROD_RIGID_CONTACTS_PER_VERT} contacts with the rigid geoms "
-                    "that need coupling at once, the most a vertex resolves: one per link it touches, and one more per "
-                    "geom of a link pressing it from another side. Please keep fewer coupled links overlapping at any "
-                    "point a rod reaches."
+                    f"A vertex of the rods touches more than {ROD_RIGID_CONTACTS_PER_VERT} links of the rigid geoms "
+                    "that need coupling at once, the most a vertex resolves with one contact per link. Please keep "
+                    "fewer coupled links overlapping at any point a rod reaches."
                 ),
             },
         )
