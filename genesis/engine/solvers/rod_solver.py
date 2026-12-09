@@ -204,9 +204,10 @@ class RodVertsState(Data, kind=DataKind.STATE, shape=(ROD_VERTS, ENVS)):
     is_constrained: qd.Tensor = field(bool)
     link_idx: qd.Tensor = field(int)
     target_pos: qd.Tensor = field((float, 3), grad=True)
-    # The position at the start of the substep, from which the velocity and the reference frames are updated. Between
-    # two steps, it holds the position at the start of the last substep, or the position of a vertex placed since by
-    # the build, a setter or a restore of the state (see 'RodSolver.get_verts_substep_vel')
+    # The position at the start of the substep, from which the reference frames are updated and the position at its end
+    # is placed (see 'dp_substep'). Between two steps, it holds the position at the start of the last substep, or the
+    # position of a vertex placed since by the build, a setter or a restore of the state (see
+    # 'RodSolver.get_verts_substep_vel')
     pos_prev: qd.Tensor = field((float, 3), kind=DataKind.SCRATCH, grad=True)
     dp_stretching: qd.Tensor = field((float, 3), kind=DataKind.SCRATCH, grad=True)
     dp_contact: qd.Tensor = field((float, 3), kind=DataKind.SCRATCH, grad=True, labels=ROD_CONTACTS)
@@ -244,6 +245,12 @@ class RodVertsState(Data, kind=DataKind.STATE, shape=(ROD_VERTS, ENVS)):
     # The number of rod-rod contacts whose friction moves the vertex at the substep, over which they share their moves
     # of the vertex (see func_edge_pair_shares)
     n_friction_contacts: qd.Tensor = field(int, kind=DataKind.SCRATCH, labels=ROD_CONTACTS)
+    # The displacement of the vertex since the start of the substep, summed from the inertial step and the corrections,
+    # all small, by every kernel that moves the vertex along with its position (the integration, the projections, the
+    # friction, the rigid coupling). The velocity and the moves over the substep are read from it rather than from the
+    # difference of two large positions, and the position at the end of the substep is placed from it (see
+    # func_finalize_rod_positions)
+    dp_substep: qd.Tensor = field((float, 3), kind=DataKind.SCRATCH, grad=True)
 
 
 class RodEdgesState(Data, kind=DataKind.STATE, shape=(ROD_EDGES, ENVS)):
@@ -1123,9 +1130,7 @@ def func_gather_stretching(
                     stiffness = rod_state.rods.stretching_stiffness[i_r, i_b]
                     compliance_stiffness = rod_info.edges.rest_length[i_e] / (math.pi * radius * radius * dt * dt)
                     damping_stiffness = rod_state.rods.stretching_damping[i_r, i_b] / dt
-                move = (rod_state.verts.pos[i_v_e, i_b] - rod_state.verts.pos_prev[i_v_e, i_b]) - (
-                    rod_state.verts.pos[i_v_s, i_b] - rod_state.verts.pos_prev[i_v_s, i_b]
-                )
+                move = rod_state.verts.dp_substep[i_v_e, i_b] - rod_state.verts.dp_substep[i_v_s, i_b]
                 residual = (
                     stiffness * (length - rod_info.edges.rest_length[i_e])
                     + compliance_stiffness * rod_state.edges.stretching_multiplier[i_e, i_b]
@@ -1152,10 +1157,11 @@ def func_integrate_rod_positions(rod_state: RodState, rod_info: RodInfo):
     'first_stretching_inv_mass_scale' (see RodInfo and 'kernel_project_rod_stretching')."""
     for i_v, i_b in qd.ndrange(*rod_state.verts.pos.shape, axes=qd.static(eoa(rod_state.verts.pos))):
         rod_state.verts.pos_prev[i_v, i_b] = rod_state.verts.pos[i_v, i_b]
+        dp = qd.Vector.zero(gs.qd_float, 3)
         if func_is_free(i_v, i_b, rod_state):
-            rod_state.verts.pos[i_v, i_b] = (
-                rod_state.verts.pos[i_v, i_b] + rod_info.substep_dt[None] * rod_state.verts.vel[i_v, i_b]
-            )
+            dp = rod_info.substep_dt[None] * rod_state.verts.vel[i_v, i_b]
+        rod_state.verts.pos[i_v, i_b] = rod_state.verts.pos[i_v, i_b] + dp
+        rod_state.verts.dp_substep[i_v, i_b] = dp
 
     for i_e, i_b in qd.ndrange(*rod_state.edges.theta.shape, axes=qd.static(eoa(rod_state.edges.theta))):
         i_v_s, i_v_e = rod_info.edges.verts_idx[i_e]
@@ -1197,9 +1203,9 @@ def func_project_rod_stretching(
     """
     for i_v, i_b in qd.ndrange(*rod_state.verts.pos.shape, axes=qd.static(eoa(rod_state.verts.pos))):
         if project_stretching:
-            rod_state.verts.pos[i_v, i_b] = rod_state.verts.pos[i_v, i_b] + func_last_projection_correction(
-                i_v, i_b, rod_state, rod_config
-            )
+            dp = func_last_projection_correction(i_v, i_b, rod_state, rod_config)
+            rod_state.verts.pos[i_v, i_b] = rod_state.verts.pos[i_v, i_b] + dp
+            rod_state.verts.dp_substep[i_v, i_b] = rod_state.verts.dp_substep[i_v, i_b] + dp
     func_gather_rod_stretching(rod_state, rod_info, project_stretching)
 
 
@@ -1237,9 +1243,9 @@ def kernel_project_rod_stretching_atomic(rod_state: RodState, rod_info: RodInfo,
     """Run a projection of the stretching constraints whose contacts sum through atomics, without
     `is_deterministic` (see func_project_rod_stretching)."""
     for i_v, i_b in qd.ndrange(*rod_state.verts.pos.shape, axes=qd.static(eoa(rod_state.verts.pos))):
-        rod_state.verts.pos[i_v, i_b] = rod_state.verts.pos[i_v, i_b] + func_taken_projection_correction(
-            i_v, i_b, rod_state, rod_config
-        )
+        dp = func_taken_projection_correction(i_v, i_b, rod_state, rod_config)
+        rod_state.verts.pos[i_v, i_b] = rod_state.verts.pos[i_v, i_b] + dp
+        rod_state.verts.dp_substep[i_v, i_b] = rod_state.verts.dp_substep[i_v, i_b] + dp
     func_gather_rod_stretching(rod_state, rod_info, project_stretching=True)
 
 
@@ -1565,8 +1571,10 @@ def func_project_rod_contacts(
     N_PROBES = qd.static(8)
     HASH_MULTIPLIER = qd.static(0x5BD1E995)
     for i_v, i_b in qd.ndrange(*rod_state.verts.pos.shape, axes=qd.static(eoa(rod_state.verts.pos))):
-        pos = rod_state.verts.pos[i_v, i_b] + rod_state.verts.dp_stretching[i_v, i_b]
+        dp = rod_state.verts.dp_stretching[i_v, i_b]
+        pos = rod_state.verts.pos[i_v, i_b] + dp
         rod_state.verts.pos[i_v, i_b] = pos
+        rod_state.verts.dp_substep[i_v, i_b] = rod_state.verts.dp_substep[i_v, i_b] + dp
         rod_state.verts.dp_contact[i_v, i_b] = qd.Vector.zero(gs.qd_float, 3)
         rod_state.verts.n_contacts[i_v, i_b] = 0
         # The sums are emptied before the contacts add to them, whatever a reversal left in them
@@ -1679,9 +1687,9 @@ def func_project_rod_friction(rod_state: RodState, rod_info: RodInfo, rod_config
     """
     IS_EXACT = qd.static(rod_config.is_deterministic)
     for i_v, i_b in qd.ndrange(*rod_state.verts.pos.shape, axes=qd.static(eoa(rod_state.verts.pos))):
-        rod_state.verts.pos[i_v, i_b] = rod_state.verts.pos[i_v, i_b] + func_last_projection_correction(
-            i_v, i_b, rod_state, rod_config
-        )
+        dp = func_last_projection_correction(i_v, i_b, rod_state, rod_config)
+        rod_state.verts.pos[i_v, i_b] = rod_state.verts.pos[i_v, i_b] + dp
+        rod_state.verts.dp_substep[i_v, i_b] = rod_state.verts.dp_substep[i_v, i_b] + dp
         rod_state.verts.dp_friction[i_v, i_b] = qd.Vector.zero(gs.qd_float, 3)
         rod_state.verts.n_friction_contacts[i_v, i_b] = 0
         if qd.static(IS_EXACT):
@@ -1730,15 +1738,14 @@ def func_project_rod_friction(rod_state: RodState, rod_info: RodInfo, rod_config
                                 rod_state.verts.n_friction_contacts,
                             )
                         else:
-                            # The displacement of the closest points over the substep, each point keeping its place
-                            # along its edge
-                            disp_a = (1.0 - t) * (p_a1 - rod_state.verts.pos_prev[i_v_a1, i_b]) + t * (
-                                p_a2 - rod_state.verts.pos_prev[i_v_a2, i_b]
+                            # The relative displacement of the closest points over the substep, each point keeping its
+                            # place along its edge
+                            disp = (
+                                (1.0 - t) * rod_state.verts.dp_substep[i_v_a1, i_b]
+                                + t * rod_state.verts.dp_substep[i_v_a2, i_b]
+                                - (1.0 - u) * rod_state.verts.dp_substep[i_v_b1, i_b]
+                                - u * rod_state.verts.dp_substep[i_v_b2, i_b]
                             )
-                            disp_b = (1.0 - u) * (p_b1 - rod_state.verts.pos_prev[i_v_b1, i_b]) + u * (
-                                p_b2 - rod_state.verts.pos_prev[i_v_b2, i_b]
-                            )
-                            disp = disp_a - disp_b
                             # The tangent plane of the closest points the friction starts from, that of the last
                             # projection where the pair penetrated if their axes cross
                             normal = rod_state.edge_pairs.normal[i_c, i_b]
@@ -1805,6 +1812,12 @@ def func_finalize_rod_positions(
     """Apply the last correction of the rods and the constraints of the vertices, then update the reference frames and
     the velocities of the rods.
 
+    The velocity of a vertex is its displacement over the substep, summed from the inertial step and the corrections
+    ('dp_substep'), all small, rather than the difference of its positions at both ends of the substep: in single
+    precision far from the origin, each write of a position rounds it to the spacing of the floats there, and the
+    difference of two positions would carry these roundings into the velocity, biasing it (the velocity is then
+    quantized to that spacing over the substep, so that a slow vertex stops moving altogether).
+
     The last correction is the one of the contacts with the rigid geoms where the rods couple with them (see
     'LegacyCoupler.project_rod_rigid_contacts'), the last one of the rods otherwise (see func_friction_correction).
     """
@@ -1819,9 +1832,16 @@ def func_finalize_rod_positions(
             )
         else:
             dp = func_friction_correction(i_v, i_b, rod_state, rod_config)
-        rod_state.verts.pos[i_v, i_b] = rod_state.verts.pos[i_v, i_b] + dp
+        # The position at the end of the substep is rounded once, from its start and its whole displacement, rather
+        # than once per correction
+        pos_prev = rod_state.verts.pos_prev[i_v, i_b]
+        dp_substep = rod_state.verts.dp_substep[i_v, i_b] + dp
+        pos = pos_prev + dp_substep
         if rod_state.verts.is_constrained[i_v, i_b]:
-            rod_state.verts.pos[i_v, i_b] = func_constraint_target(i_v, i_b, rod_state, links_state)
+            pos = func_constraint_target(i_v, i_b, rod_state, links_state)
+            dp_substep = pos - pos_prev
+        rod_state.verts.pos[i_v, i_b] = pos
+        rod_state.verts.dp_substep[i_v, i_b] = dp_substep
 
     # The reference frames follow the tangents of the edges by parallel transport
     for i_e, i_b in qd.ndrange(*rod_state.edges.theta.shape, axes=qd.static(eoa(rod_state.edges.theta))):
@@ -1834,7 +1854,7 @@ def func_finalize_rod_positions(
 
     for i_v, i_b in qd.ndrange(*rod_state.verts.pos.shape, axes=qd.static(eoa(rod_state.verts.pos))):
         if func_is_free(i_v, i_b, rod_state):
-            dp = rod_state.verts.pos[i_v, i_b] - rod_state.verts.pos_prev[i_v, i_b]
+            dp = rod_state.verts.dp_substep[i_v, i_b]
             # The moves of the rod alone out of the rigid geoms and back to where its contacts stick change no velocity
             if qd.static(rod_config.has_rigid_contacts):
                 dp = dp - rod_state.verts.dp_rigid_overlap[i_v, i_b] - rod_state.verts.dp_rigid_stick[i_v, i_b]

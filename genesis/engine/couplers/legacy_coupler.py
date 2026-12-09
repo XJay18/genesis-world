@@ -3884,9 +3884,9 @@ def func_project_rod_rigid_normal(
     IS_EXACT = qd.static(rod_config.is_deterministic)
     if qd.static(compute_contacts):
         for i_v, i_b in qd.ndrange(rod_state.verts.pos.shape[0], rod_state.verts.pos.shape[1]):
-            rod_state.verts.pos[i_v, i_b] = rod_state.verts.pos[i_v, i_b] + func_friction_correction(
-                i_v, i_b, rod_state, rod_config
-            )
+            dp = func_friction_correction(i_v, i_b, rod_state, rod_config)
+            rod_state.verts.pos[i_v, i_b] = rod_state.verts.pos[i_v, i_b] + dp
+            rod_state.verts.dp_substep[i_v, i_b] = rod_state.verts.dp_substep[i_v, i_b] + dp
             rod_state.rigid_slots.n_near_geoms[i_v, i_b] = 0
         for i_l, i_b in qd.ndrange(
             rod_state.rigid_contacts.links_contacts_weight.shape[0], rod_state.verts.pos.shape[1]
@@ -4115,10 +4115,8 @@ def func_project_rod_rigid_normal(
                 # of the point of the geom
                 i_l = geoms_info.link_idx[i_g]
                 pos = (1.0 - t) * rod_state.verts.pos[i_v_s, i_b] + t * rod_state.verts.pos[i_v_e, i_b]
-                pos_point_prev = (1.0 - t) * rod_state.verts.pos_prev[i_v_s, i_b] + t * rod_state.verts.pos_prev[
-                    i_v_e, i_b
-                ]
-                slip = pos - pos_point_prev - func_vel_at_point(i_l, i_b, pos, links_state) * rod_info.substep_dt[None]
+                disp = (1.0 - t) * rod_state.verts.dp_substep[i_v_s, i_b] + t * rod_state.verts.dp_substep[i_v_e, i_b]
+                slip = disp - func_vel_at_point(i_l, i_b, pos, links_state) * rod_info.substep_dt[None]
                 rod_state.rigid_contacts.normal[i_v, i_c, i_b] = normal
                 rod_state.rigid_contacts.penetration[i_v, i_c, i_b] = penetration
                 rod_state.rigid_contacts.penetration_start[i_v, i_c, i_b] = qd.max(penetration + slip.dot(normal), 0.0)
@@ -4490,6 +4488,7 @@ def func_project_rod_rigid_friction(
             # slip of the vertex to cancel, its normal correction included, from where it would be had it stuck to the
             # geom over the substep
             pos = rod_state.verts.pos[i_v, i_b] + rod_state.verts.dp_rigid_normal[i_v, i_b]
+            disp = rod_state.verts.dp_substep[i_v, i_b] + rod_state.verts.dp_rigid_normal[i_v, i_b]
             pos_prev = rod_state.verts.pos_prev[i_v, i_b]
             inv_masses = qd.Vector.zero(gs.qd_float, N_CONTACTS_MAX)
             target = qd.Matrix.zero(gs.qd_float, N_CONTACTS_MAX, 3)
@@ -4501,7 +4500,7 @@ def func_project_rod_rigid_friction(
                     normal = rod_state.rigid_contacts.normal[i_v, i_c, i_b]
                     i_g = rod_state.rigid_contacts.geom_idx[i_v, i_c, i_b]
                     i_l = geoms_info.link_idx[i_g]
-                    slip = pos - pos_prev - func_vel_at_point(i_l, i_b, pos_prev, links_state) * dt
+                    slip = disp - func_vel_at_point(i_l, i_b, pos_prev, links_state) * dt
                     slip = slip - slip.dot(normal) * normal
                     for k in qd.static(range(3)):
                         target[i_c, k] = slip[k]

@@ -15,7 +15,9 @@ pytestmark = [pytest.mark.precision("64")]
 
 
 @pytest.mark.required
-def test_morphs_fall_freely_at_rest_shape(asset_tmp_path, show_viewer):
+# In single precision at 100 m, the positions are spaced by about 1e-5 m, more than the fall of a substep from rest
+@pytest.mark.parametrize("precision, height, tol", [("64", 0.5, 1e-10), ("32", 100.0, 1e-4)])
+def test_morphs_fall_freely_at_rest_shape(precision, height, tol, asset_tmp_path, show_viewer):
     dt, substeps, damping, gravity = 1e-3, 5, 10.0, -9.81
     scene = gs.Scene(
         sim_options=gs.options.SimOptions(
@@ -27,8 +29,8 @@ def test_morphs_fall_freely_at_rest_shape(asset_tmp_path, show_viewer):
             damping=damping,
         ),
         viewer_options=gs.options.ViewerOptions(
-            camera_pos=(0.6, -1.5, 1.0),
-            camera_lookat=(0.6, 0.0, 0.5),
+            camera_pos=(0.6, -1.5, height + 0.5),
+            camera_lookat=(0.6, 0.0, height),
         ),
         show_viewer=show_viewer,
     )
@@ -44,27 +46,27 @@ def test_morphs_fall_freely_at_rest_shape(asset_tmp_path, show_viewer):
             type="rod",
             n_vertices=16,
             interval=0.01,
-            pos=(0.0, 0.0, 0.5),
+            pos=(0.0, 0.0, height),
         ),
         gs.morphs.ParameterizedRod(
             type="circle",
             n_vertices=16,
             radius=0.05,
-            pos=(0.3, 0.0, 0.5),
+            pos=(0.3, 0.0, height),
         ),
         gs.morphs.ParameterizedRod(
             type="half_circle",
             n_vertices=16,
             radius=0.05,
-            pos=(0.6, 0.0, 0.5),
+            pos=(0.6, 0.0, height),
         ),
         gs.morphs.Rod(
             file=file,
-            pos=(0.9, 0.0, 0.5),
+            pos=(0.9, 0.0, height),
         ),
         gs.morphs.Rod(
             file=loop_file,
-            pos=(1.2, 0.0, 0.5),
+            pos=(1.2, 0.0, height),
             is_loop=True,
         ),
     )
@@ -106,7 +108,7 @@ def test_morphs_fall_freely_at_rest_shape(asset_tmp_path, show_viewer):
         vel = vel * math.exp(-substep_dt * damping) + substep_dt * gravity
         fall += substep_dt * vel
     for rod, pos in zip(rods, pos_init):
-        assert_allclose(rod.get_verts_pos() - pos, (0.0, 0.0, fall), tol=1e-10)
+        assert_allclose(rod.get_verts_pos() - pos, (0.0, 0.0, fall), tol=tol)
 
 
 @pytest.mark.required
