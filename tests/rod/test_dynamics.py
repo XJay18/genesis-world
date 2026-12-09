@@ -172,7 +172,8 @@ def test_rod_weight_follows_linear_density(show_viewer):
 
 
 @pytest.mark.required
-def test_stiff_extensible_rod_hangs_at_its_stretch_at_long_substeps(show_viewer):
+@pytest.mark.parametrize("n_pbd_iters", [100, 1])
+def test_stiff_extensible_rod_hangs_at_its_stretch_at_long_substeps(n_pbd_iters, show_viewer):
     dt, substeps, gravity = 1e-3, 2, -9.81
     scene = gs.Scene(
         sim_options=gs.options.SimOptions(
@@ -180,10 +181,11 @@ def test_stiff_extensible_rod_hangs_at_its_stretch_at_long_substeps(show_viewer)
             substeps=substeps,
             gravity=(0.0, 0.0, gravity),
         ),
-        # The projections of a substep converge on the stretch of the rod at this count, and the damping settles it
+        # The projections of a substep converge on the stretch of the rod at 100 of them, and the damping settles it. A
+        # single one, an odd count, leaves the rod several times softer than its material and settles it more slowly
         rod_options=gs.options.RodOptions(
             damping=300.0,
-            n_pbd_iters=100,
+            n_pbd_iters=n_pbd_iters,
         ),
         viewer_options=gs.options.ViewerOptions(
             camera_pos=(0.3, -0.3, 0.5),
@@ -216,9 +218,17 @@ def test_stiff_extensible_rod_hangs_at_its_stretch_at_long_substeps(show_viewer)
     # The edge j from the bottom holds the weight of the j + 1 vertices below it, which stretches it by that weight over
     # K pi r^2
     edges_weight = mass * -gravity * (np.arange(n_verts - 1) + 1.0)
-    strain = torch.linalg.norm(rod.get_verts_pos().diff(dim=0), dim=-1) / interval - 1.0
-    assert_allclose(strain, edges_weight / (stiffness * math.pi * radius**2), rtol=1e-9)
-    assert_allclose(rod.get_verts_vel(), 0.0, atol=1e-10)
+    strain_static = edges_weight / (stiffness * math.pi * radius**2)
+    strain = tensor_to_array(torch.linalg.norm(rod.get_verts_pos().diff(dim=0), dim=-1)) / interval - 1.0
+    if n_pbd_iters == 100:
+        assert_allclose(strain, strain_static, rtol=1e-9)
+        assert_allclose(rod.get_verts_vel(), 0.0, atol=1e-10)
+    else:
+        # The multipliers start each substep at zero, so that projections cut short hold an edge with less than its
+        # tension, which leaves the rod softer than its material
+        strain_ratio = strain / strain_static
+        assert ((strain_ratio >= 1.0) & (strain_ratio < 2e1)).all()
+        assert_allclose(rod.get_verts_vel(), 0.0, atol=2e-8)
 
 
 @pytest.mark.required
@@ -524,7 +534,8 @@ def test_spinning_rod_keeps_angular_momentum(show_viewer):
 
 
 @pytest.mark.required
-def test_inextensible_edge_lengths_and_checkpoint(show_viewer):
+@pytest.mark.parametrize("n_pbd_iters", [10, 9])
+def test_inextensible_edge_lengths_and_checkpoint(n_pbd_iters, show_viewer):
     n_verts, interval = 50, 0.01
     scene = gs.Scene(
         sim_options=gs.options.SimOptions(
@@ -534,6 +545,7 @@ def test_inextensible_edge_lengths_and_checkpoint(show_viewer):
         rod_options=gs.options.RodOptions(
             damping=10.0,
             angular_damping=5.0,
+            n_pbd_iters=n_pbd_iters,
         ),
         viewer_options=gs.options.ViewerOptions(
             camera_pos=(0.3, -1.2, 0.6),
@@ -569,8 +581,9 @@ def test_inextensible_edge_lengths_and_checkpoint(show_viewer):
     # leaves an edge pulling vertices of mass m with a tension T stretched by 2 h^2 T / (k m l) on average with its
     # neighbour, and every other edge by twice that for an even k. Swinging down, the rod pulls its clamp with less
     # than the weight of its free vertices, which bounds the strain by 4 h^2 (n_verts - 2) g / (k l), 7.5e-4 at the
-    # default 10 projections.
-    assert max(length_errors) < 1e-3
+    # default 10 projections. The first projection of an odd k corrects half of the length errors, which counts as half
+    # a projection and leaves neighbouring edges stretched alike: 2 h^2 (n_verts - 2) g / ((k - 1/2) l), 4.4e-4 at 9.
+    assert max(length_errors) < (1e-3 if n_pbd_iters % 2 == 0 else 5e-4)
     # Every projection is gathered per vertex in a fixed order, so identical environments stay bitwise identical
     assert_equal(pos, pos[:1].expand_as(pos))
 

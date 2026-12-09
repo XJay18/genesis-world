@@ -154,6 +154,11 @@ class RodInfo(Data):
     edge_pairs_idx: qd.Tensor = field((int, 2), shape=(ROD_EDGE_PAIRS,), kind=DataKind.CONSTANT, labels=ROD_ALL_PAIRS)
     gravity: qd.Tensor = field((float, 3), shape=(ENVS,), kind=DataKind.INFO)
     substep_dt: qd.Tensor = field(float, shape=(), kind=DataKind.CONSTANT)
+    # The factor of the inverse masses 'w' in the denominator of the first projection of the stretching of a substep, 1
+    # or 2 (see RodData and 'func_gather_stretching'). At 2 it shrinks the steps of the edges by ((1 + g) w + a) /
+    # (2 (1 + g) w + a), to half at zero compliance where each vertex averages the corrections of its two edges, and the
+    # projection contracts every mode of the stretch along a rod without reversing it, whatever the masses
+    first_stretching_inv_mass_scale: qd.Tensor = field(float, shape=(), kind=DataKind.CONSTANT)
     # The edges of a rod closer than this many edges do not collide (see 'RodOptions.adjacent_gap'), and the margin of
     # the broadphase, how far the vertices of an environment may move over the projections of a substep before the
     # pairs outside of the candidates are tested (see 'kernel_project_rod_contacts')
@@ -506,6 +511,14 @@ class RodData(Data):
             values=dict(
                 rod_info=dict(
                     substep_dt=solver._substep_dt,
+                    # A projection of the stretching moves each vertex by the full corrections of both its edges, which
+                    # overshoots the mode of the stretch alternating along a rod and reverses it. An odd count of them
+                    # leaves that mode reversed at the end of a substep and the next substep amplifies it, past the
+                    # stability of the rods wherever the projections leave much of it (an inextensible rod, a stiff
+                    # extensible one at a long substep). The first projection of an odd count takes the factor 2, which
+                    # reverses no mode (see RodInfo), and leaves an even count of plain ones, so that no mode ends a
+                    # substep reversed.
+                    first_stretching_inv_mass_scale=2.0 if solver._n_pbd_iters % 2 == 1 else 1.0,
                     damping=options.damping,
                     angular_damping=options.angular_damping,
                     EPS=gs.EPS,
@@ -1068,7 +1081,9 @@ def kernel_update_rod_velocities(rod_state: RodState, rod_info: RodInfo):
 
 
 @qd.func
-def func_gather_stretching(i_v: int, i_b: int, rod_state: RodState, rod_info: RodInfo) -> qd.types.vector(3):
+def func_gather_stretching(
+    i_v: int, i_b: int, inv_mass_scale: float, rod_state: RodState, rod_info: RodInfo
+) -> qd.types.vector(3):
     """Return the sum of the corrections the stretching constraints of the edges of a vertex ask of its position, and
     write the step of the multiplier of the edge the vertex starts.
 
@@ -1079,7 +1094,8 @@ def func_gather_stretching(i_v: int, i_b: int, rod_state: RodState, rod_info: Ro
     squared substep and 'g = eta / (K dt)' its damping, 'K' and 'eta' being the stretching stiffness and damping of the
     rod, 'A' its cross-section and 'l' the rest length of the edge. An inextensible rod takes zero compliance and zero
     damping, which projects the edge onto its rest length. Each edge splits the correction between its two vertices in
-    proportion to their inverse masses.
+    proportion to their inverse masses. `inv_mass_scale` multiplies 'w' in the denominator (see
+    'first_stretching_inv_mass_scale' in RodInfo).
     """
     dp = qd.Vector.zero(gs.qd_float, 3)
     for i_slot in qd.static(range(2)):
@@ -1090,7 +1106,7 @@ def func_gather_stretching(i_v: int, i_b: int, rod_state: RodState, rod_info: Ro
             i_v_s, i_v_e = rod_info.edges.verts_idx[i_e]
             inv_mass_s = func_inverse_mass(i_v_s, i_b, rod_state, rod_info)
             inv_mass_e = func_inverse_mass(i_v_e, i_b, rod_state, rod_info)
-            inv_mass_sum = inv_mass_s + inv_mass_e
+            inv_mass_sum = inv_mass_scale * (inv_mass_s + inv_mass_e)
             edge = rod_state.verts.pos[i_v_e, i_b] - rod_state.verts.pos[i_v_s, i_b]
             length = edge.norm()
             if inv_mass_sum > rod_info.EPS[None] and length > rod_info.EPS[None]:
@@ -1132,7 +1148,8 @@ def func_gather_stretching(i_v: int, i_b: int, rod_state: RodState, rod_info: Ro
 @qd.func
 def func_integrate_rod_positions(rod_state: RodState, rod_info: RodInfo):
     """Integrate the positions and the twist angles of the rods over a substep, then compute the first corrections of
-    the stretching constraints, from multipliers starting at zero (see 'kernel_project_rod_stretching')."""
+    the stretching constraints, from multipliers starting at zero, with the inverse masses scaled by
+    'first_stretching_inv_mass_scale' (see RodInfo and 'kernel_project_rod_stretching')."""
     for i_v, i_b in qd.ndrange(*rod_state.verts.pos.shape, axes=qd.static(eoa(rod_state.verts.pos))):
         rod_state.verts.pos_prev[i_v, i_b] = rod_state.verts.pos[i_v, i_b]
         if func_is_free(i_v, i_b, rod_state):
@@ -1149,7 +1166,9 @@ def func_integrate_rod_positions(rod_state: RodState, rod_info: RodInfo):
         rod_state.edges.stretching_multiplier[i_e, i_b] = 0.0
 
     for i_v, i_b in qd.ndrange(*rod_state.verts.pos.shape, axes=qd.static(eoa(rod_state.verts.pos))):
-        rod_state.verts.dp_stretching[i_v, i_b] = func_gather_stretching(i_v, i_b, rod_state, rod_info)
+        rod_state.verts.dp_stretching[i_v, i_b] = func_gather_stretching(
+            i_v, i_b, rod_info.first_stretching_inv_mass_scale[None], rod_state, rod_info
+        )
 
 
 @qd.kernel(fastcache=True)
@@ -1195,7 +1214,9 @@ def func_gather_rod_stretching(rod_state: RodState, rod_info: RodInfo, project_s
             )
     for i_v, i_b in qd.ndrange(*rod_state.verts.pos.shape, axes=qd.static(eoa(rod_state.verts.pos))):
         if project_stretching:
-            rod_state.verts.dp_stretching[i_v, i_b] = func_gather_stretching(i_v, i_b, rod_state, rod_info)
+            rod_state.verts.dp_stretching[i_v, i_b] = func_gather_stretching(
+                i_v, i_b, inv_mass_scale=1.0, rod_state=rod_state, rod_info=rod_info
+            )
 
 
 @reversed_with_atomic_sums
