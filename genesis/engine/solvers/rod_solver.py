@@ -199,7 +199,9 @@ class RodVertsState(Data, kind=DataKind.STATE, shape=(ROD_VERTS, ENVS)):
     pos: qd.Tensor = field((float, 3), grad=True)
     vel: qd.Tensor = field((float, 3), grad=True)
     # A fixed vertex keeps its position at zero velocity, and its inverse mass is zero in every projection. A vertex
-    # both fixed and constrained follows its constraint, and is at rest again once released from it.
+    # both fixed and constrained follows its constraint, and is at rest again once released from it. The order of the
+    # two releases matters: unfixed first, then released, it flies on at the velocity of its link; released first, then
+    # unfixed, it starts at rest.
     is_fixed: qd.Tensor = field(bool)
     # A constrained vertex follows its target, given in the frame of the rigid link 'link_idx', or in the world frame
     # for -1. Setting the constraint changes neither its position nor its velocity, which it keeps up to the next
@@ -2583,9 +2585,9 @@ class RodSolver(GravityMixin, TimeBasedMixin, Solver):
         """
         Set the velocity of some vertices of the rods, in m/s (see 'set_verts_pos' for the arguments).
 
-        A free vertex takes the value given. A fixed vertex gets zero velocity whatever the value, and a constrained one
-        keeps its own (see 'is_fixed' and 'is_constrained' in RodVertsState), so that the rods and the MPM materials it
-        touches see it move as it does.
+        A free vertex takes the value given. A fixed vertex gets zero velocity whatever the value, and a constrained one,
+        fixed or not, keeps its own (see 'is_fixed' and 'is_constrained' in RodVertsState), so that the rods and the MPM
+        materials it touches see it move as it does.
         """
         vel, verts_idx, envs_idx = self._sanitize_io_variables(
             vel, verts_idx, self.n_verts, "verts_idx", envs_idx, (3,), batched_idx=True
@@ -2717,8 +2719,8 @@ class RodSolver(GravityMixin, TimeBasedMixin, Solver):
         Constrain some vertices of the rods to target positions, or to follow a rigid link.
 
         A constrained vertex moves with its target from the next substep on, jumping there if it stands elsewhere, at
-        the velocity of the link at the target where it follows one. A vertex released by 'remove_vertex_constraints'
-        keeps its velocity, so that a rod let go by a moving link flies on (see 'is_constrained' in RodVertsState).
+        the velocity of the link at the target where it follows one. See 'is_constrained' in RodVertsState for its
+        velocity once released by 'remove_vertex_constraints'.
 
         The constraints are part of the state: a differentiable rollout may attach or release vertices between two
         steps, its gradient flowing back to the targets, the vertex positions and the link pose and velocity they are

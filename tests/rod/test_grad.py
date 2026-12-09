@@ -745,8 +745,8 @@ def test_mid_rollout_attachment_grad_matches_fd(backend, show_viewer):
             [0.0, 0.0, 0.3] + 0.1 * rng.standard_normal((n_verts, 3)), dtype=gs.tc_float, device=gs.device
         ),
         link_vel=torch.tensor(0.2 * rng.standard_normal((n_steps, 3)), dtype=gs.tc_float, device=gs.device),
-        # The loss has no kink within 5e-4 of this velocity along the direction of the check, while it has one 6e-6 from
-        # an upward velocity of 0.3
+        # The loss has no kink within 5e-4 of this velocity along the direction of the check, so that every FD step
+        # sees it smooth
         box_vel=torch.tensor([0.05, -0.02, 0.31], dtype=gs.tc_float, device=gs.device),
         E=torch.tensor(1e4, dtype=gs.tc_float, device=gs.device),
     )
@@ -803,23 +803,31 @@ def test_mid_rollout_attachment_grad_matches_fd(backend, show_viewer):
     # Directional derivatives along a random direction, with the step and the tolerance their measured floors set
     steps_and_tols = {
         "rod_vel": (1e-5, 5e-8),
-        "link_vel": (3e-4, 2e-9),
+        "link_vel": (3e-4, 5e-11),
         "box_vel": (3e-5, 1e-8),
-        "E": (1e-3, 1e-7),
+        "E": (1e-2, 5e-9),
     }
     for name, value in inputs.items():
         direction = torch.tensor(rng.standard_normal(value.shape), dtype=gs.tc_float, device=gs.device)
         step, tol = steps_and_tols[name]
-        eps = step * value if name == "E" else step
-        with torch.no_grad():
-            loss_plus = rollout(**{**inputs, name: value + eps * direction})
-            loss_minus = rollout(**{**inputs, name: value - eps * direction})
-        grad_fd = (loss_plus - loss_minus) / (2.0 * eps)
+
+        def central_difference(step):
+            eps = step * value if name == "E" else step
+            with torch.no_grad():
+                loss_plus = rollout(**{**inputs, name: value + eps * direction})
+                loss_minus = rollout(**{**inputs, name: value - eps * direction})
+            return (loss_plus - loss_minus) / (2.0 * eps)
+
+        grad_fd = central_difference(step)
+        # The truncation error of the stiffness falls below the noise of the loss only at steps where that noise exceeds
+        # the tolerance: the Richardson extrapolation of the steps h and 3h cancels its leading term instead
+        if name == "E":
+            grad_fd = (9.0 * grad_fd - central_difference(3.0 * step)) / 8.0
         grad_ad = (inputs_ad[name].grad * direction).sum()
         assert abs(grad_ad - grad_fd) <= tol * abs(grad_fd), name
         # The velocity of the driven box reaches the loss through the attachment alone
         if name == "link_vel":
-            assert abs(grad_fd) > 2e-3
+            assert abs(grad_fd) > 1e-1
 
 
 @pytest.mark.required

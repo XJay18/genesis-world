@@ -808,11 +808,12 @@ def test_vertex_constraints_reset_with_state(show_viewer):
             verts_vel = link_entity.get_vel()[:, None] + torch.linalg.cross(
                 link_entity.get_ang()[:, None], verts_pos - link_entity.get_pos()[:, None]
             )
-            assert_allclose(rod.get_verts_vel()[:, verts_idx], verts_vel, atol=5e-17)
+            # Both sides round the same velocities, under 0.5 m/s, in a different order: about two ulp of them apart
+            assert_allclose(rod.get_verts_vel()[:, verts_idx], verts_vel, atol=1e-16)
         # The projections see the held vertices move with the cube, so that the free edge ends every substep at its
-        # length
+        # length, up to the rounding of its coordinates of about 0.5 m: about two ulp of them
         tether_pos = tether.get_verts_pos()
-        assert_allclose(torch.linalg.norm(tether_pos[:, 2] - tether_pos[:, 1], dim=-1), tether_edge_length, atol=5e-17)
+        assert_allclose(torch.linalg.norm(tether_pos[:, 2] - tether_pos[:, 1], dim=-1), tether_edge_length, atol=2e-16)
     assert_allclose(rods[0].get_verts_pos()[:, :2], pos_init[0][:, :2], tol=gs.EPS)
     assert_allclose(rods[1].get_verts_pos()[1, 2], pos_init[1][1, 2] + shift, tol=gs.EPS)
     assert_allclose(rods[2].get_verts_pos(), pos_init[2], tol=gs.EPS)
