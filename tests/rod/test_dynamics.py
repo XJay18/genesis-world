@@ -16,8 +16,8 @@ pytestmark = [pytest.mark.precision("64")]
 
 @pytest.mark.required
 # In single precision at 100 m, the positions are spaced by about 1e-5 m, more than the fall of a substep from rest
-@pytest.mark.parametrize("precision, height, tol", [("64", 0.5, 1e-10), ("32", 100.0, 1e-4)])
-def test_morphs_fall_freely_at_rest_shape(precision, height, tol, asset_tmp_path, show_viewer):
+@pytest.mark.parametrize("precision, height, tol_pos, tol_vel", [("64", 0.5, 1e-10, 2e-12), ("32", 100.0, 1e-4, 2e-7)])
+def test_morphs_fall_freely_at_rest_shape(precision, height, tol_pos, tol_vel, asset_tmp_path, show_viewer):
     dt, substeps, damping, gravity = 1e-3, 5, 10.0, -9.81
     scene = gs.Scene(
         sim_options=gs.options.SimOptions(
@@ -108,7 +108,9 @@ def test_morphs_fall_freely_at_rest_shape(precision, height, tol, asset_tmp_path
         vel = vel * math.exp(-substep_dt * damping) + substep_dt * gravity
         fall += substep_dt * vel
     for rod, pos in zip(rods, pos_init):
-        assert_allclose(rod.get_verts_pos() - pos, (0.0, 0.0, fall), tol=tol)
+        assert_allclose(rod.get_verts_pos() - pos, (0.0, 0.0, fall), tol=tol_pos)
+        # The rounding of a rest shape out of any plane sets its vertices vibrating, which averages out over the rod
+        assert_allclose(rod.get_verts_vel().mean(dim=-2), (0.0, 0.0, vel), tol=tol_vel)
 
 
 @pytest.mark.required

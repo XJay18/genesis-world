@@ -1183,13 +1183,13 @@ def kernel_integrate_rod_positions(rod_state: RodState, rod_info: RodInfo):
     func_integrate_rod_positions(rod_state, rod_info)
 
 
-# The projections of the stretching and contact constraints run as a chain of kernels, each applying the corrections
-# the previous one computed before computing its own from the positions this leaves. Within a kernel, the positions and
-# the multipliers of the stretching are written once, linearly, before any loop reads them, so that autodiff reverses
-# every loop at the values it read. The chain of a substep is: 'kernel_integrate_rod_positions', then for each
-# projection the contacts and the stretching of the next one, then the friction of the rod-rod contacts
-# ('kernel_project_rod_friction'), the contacts with the rigid geoms where the rods couple with them
-# ('LegacyCoupler.project_rod_rigid_contacts'), and 'kernel_finalize_rod_positions'.
+# The projections of the stretching and contact constraints run as a chain of kernels, each applying the corrections the
+# previous one computed before computing its own from the positions this leaves. Within a kernel, the positions, their
+# displacement over the substep ('dp_substep') and the multipliers of the stretching are written once, linearly, before
+# any loop reads them, so that autodiff reverses every loop at the values it read. The chain of a substep is:
+# 'kernel_integrate_rod_positions', then for each projection the contacts and the stretching of the next one, then the
+# friction of the rod-rod contacts ('kernel_project_rod_friction'), the contacts with the rigid geoms where the rods
+# couple with them ('LegacyCoupler.project_rod_rigid_contacts'), and 'kernel_finalize_rod_positions'.
 @qd.func
 def func_project_rod_stretching(
     rod_state: RodState, rod_info: RodInfo, rod_config: qd.template(), project_stretching: qd.template()
@@ -1813,10 +1813,12 @@ def func_finalize_rod_positions(
     the velocities of the rods.
 
     The velocity of a vertex is its displacement over the substep, summed from the inertial step and the corrections
-    ('dp_substep'), all small, rather than the difference of its positions at both ends of the substep: in single
-    precision far from the origin, each write of a position rounds it to the spacing of the floats there, and the
-    difference of two positions would carry these roundings into the velocity, biasing it (the velocity is then
-    quantized to that spacing over the substep, so that a slow vertex stops moving altogether).
+    ('dp_substep'), all small, rather than the difference of its positions at both ends of the substep. In single
+    precision far from the origin, a position is rounded to the spacing of the floats there, and the difference of two
+    positions would quantize the velocity to that spacing over the substep. The position itself is still rounded once
+    per substep, so that a steady motion slower than about half that spacing per substep is lost or biased in the
+    position while the velocity keeps its value. Double precision or a scene near the origin avoid it, and a full fix
+    would carry the rounding residual of the position from one substep to the next.
 
     The last correction is the one of the contacts with the rigid geoms where the rods couple with them (see
     'LegacyCoupler.project_rod_rigid_contacts'), the last one of the rods otherwise (see func_friction_correction).
