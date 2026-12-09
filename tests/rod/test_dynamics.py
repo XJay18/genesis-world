@@ -664,13 +664,15 @@ def test_straight_rest_state(show_viewer):
 @pytest.mark.debug(True)
 @pytest.mark.parametrize("backend", [gs.cpu])
 def test_vertex_constraints_reset_with_state(show_viewer):
+    dt, substeps, damping, gravity = 1e-3, 5, 10.0, -9.81
     scene = gs.Scene(
         sim_options=gs.options.SimOptions(
-            dt=1e-3,
-            substeps=5,
+            dt=dt,
+            substeps=substeps,
+            gravity=(0.0, 0.0, gravity),
         ),
         rod_options=gs.options.RodOptions(
-            damping=10.0,
+            damping=damping,
             angular_damping=5.0,
             vis=gs.options.RodVisOptions(
                 constraints=True,
@@ -699,6 +701,17 @@ def test_vertex_constraints_reset_with_state(show_viewer):
             rho=1e5,
         ),
     )
+    # A cube moving and spinning freely, which no rod collides with
+    cube = scene.add_entity(
+        morph=gs.morphs.Box(
+            pos=(0.3, 0.6, 0.5),
+            size=(0.04, 0.04, 0.04),
+        ),
+        material=gs.materials.Rigid(
+            needs_coup=False,
+            gravity_compensation=1.0,
+        ),
+    )
     rods = [
         scene.add_entity(
             morph=gs.morphs.ParameterizedRod(
@@ -724,6 +737,17 @@ def test_vertex_constraints_reset_with_state(show_viewer):
             interval=0.01,
             axis="y",
             pos=(0.01, -0.31, 0.31),
+        ),
+        material=gs.materials.Rod.Base(
+            segment_radius=0.005,
+        ),
+    )
+    # A short rope the cube holds by two of its vertices
+    tether = scene.add_entity(
+        morph=gs.morphs.ParameterizedRod(
+            n_vertices=3,
+            interval=0.01,
+            pos=(0.3, 0.6, 0.53),
         ),
         material=gs.materials.Rod.Base(
             segment_radius=0.005,
@@ -775,11 +799,32 @@ def test_vertex_constraints_reset_with_state(show_viewer):
     for rod, rod_is_kinematic_built in zip(rods, is_kinematic_built):
         assert_equal(rod.get_verts_kinematic(), rod_is_kinematic_built)
     rods[1].set_verts_fixed(True, 2, envs_idx=1)
+    # The vertex the box holds is fixed as well, which the constraint overrides
+    rods[1].set_verts_fixed(True, 19)
     rods[1].set_vertex_constraints(19, link=box.base_link)
     shift = torch.tensor((0.0, 0.0, 0.05), dtype=gs.tc_float, device=gs.device)
     rods[1].set_verts_pos(pos_init[1] + shift)
+    # The tether is attached 1 cm above where it lies, and jumps there
+    cube.set_dofs_velocity((0.2, -0.1, 0.1, 2.0, -3.0, 5.0))
+    tether_pos_init = tether.get_verts_pos()
+    tether_offset = torch.tensor((0.0, 0.0, 0.01), dtype=gs.tc_float, device=gs.device)
+    tether.set_vertex_constraints([0, 1], target_poss=tether_pos_init[:, :2] + tether_offset, link=cube.base_link)
+    tether_edge_length = torch.linalg.norm(tether_pos_init[:, 2] - tether_pos_init[:, 1], dim=-1)
+    held_verts = ((rods[1], [19], box), (tether, [0, 1], cube))
     for _ in range(20):
         scene.step()
+        # The constrained vertices move at the velocity of their link where they stand, the step of the attach included
+        for rod, verts_idx, link_entity in held_verts:
+            verts_pos = rod.get_verts_pos()[:, verts_idx]
+            verts_vel = link_entity.get_vel()[:, None] + torch.linalg.cross(
+                link_entity.get_ang()[:, None], verts_pos - link_entity.get_pos()[:, None]
+            )
+            # Both sides round the same velocities, under 0.5 m/s, in a different order: about two ulp of them apart
+            assert_allclose(rod.get_verts_vel()[:, verts_idx], verts_vel, atol=1e-16)
+        # The projections see the held vertices move with the cube, so that the free edge ends every substep at its
+        # length, up to the rounding of its coordinates of about 0.5 m: about two ulp of them
+        tether_pos = tether.get_verts_pos()
+        assert_allclose(torch.linalg.norm(tether_pos[:, 2] - tether_pos[:, 1], dim=-1), tether_edge_length, atol=2e-16)
     assert_allclose(rods[0].get_verts_pos()[:, :2], pos_init[0][:, :2], tol=gs.EPS)
     assert_allclose(rods[1].get_verts_pos()[1, 2], pos_init[1][1, 2] + shift, tol=gs.EPS)
     assert_allclose(rods[2].get_verts_pos(), pos_init[2], tol=gs.EPS)
@@ -793,24 +838,45 @@ def test_vertex_constraints_reset_with_state(show_viewer):
     (constrained_points,) = scene.sim.render_context.get_markers()
     assert_allclose(
         constrained_points.pos,
-        torch.cat([*(rod.get_verts_pos() for rod in rods), rope.get_verts_pos()], dim=-2),
+        torch.cat([*(rod.get_verts_pos() for rod in rods), rope.get_verts_pos(), tether.get_verts_pos()], dim=-2),
         tol=gs.EPS,
     )
     assert_equal(
         constrained_points.is_active,
-        torch.cat([*(rod.get_verts_kinematic() for rod in rods), rope.get_verts_kinematic()], dim=-1),
+        torch.cat(
+            [*(rod.get_verts_kinematic() for rod in rods), rope.get_verts_kinematic(), tether.get_verts_kinematic()],
+            dim=-1,
+        ),
     )
 
-    # The vertices fixed by the morphs, by the setter and while moving, and the constrained one, keep their zero
-    # velocity whatever velocity the rods are given, so that the rope lying on the fixed rod stays where it lies
+    # The vertices fixed by the morphs, by the setter and while moving keep their zero velocity whatever velocity the
+    # rods are given, so that the rope lying on the fixed rod stays where it lies, and the constrained ones the velocity
+    # of their link, fixed or not
     rope_pos = rope.get_verts_pos()
-    for rod in rods:
+    held_verts_vel = [rod.get_verts_vel()[:, verts_idx] for rod, verts_idx, _ in held_verts]
+    for rod in (*rods, tether):
         rod.set_velocity((0.5, 0.0, 0.0))
-    rods[1].set_verts_fixed(True, 5)
-    for rod in rods:
-        assert_allclose(rod.get_verts_vel()[rod.get_verts_kinematic()], 0.0, tol=gs.EPS)
+    rods[1].set_verts_fixed(True, [5, 19])
+    is_fixed = [rod.get_verts_kinematic() for rod in rods]
+    is_fixed[1][:, 19] = False
+    for rod, rod_is_fixed in zip(rods, is_fixed):
+        assert_allclose(rod.get_verts_vel()[rod_is_fixed], 0.0, tol=gs.EPS)
+    for (rod, verts_idx, _), verts_vel in zip(held_verts, held_verts_vel):
+        assert_allclose(rod.get_verts_vel()[:, verts_idx], verts_vel, tol=gs.EPS)
+    # The vertex the box holds, fixed too, stops once released
+    rods[1].remove_vertex_constraints(19)
+    assert_allclose(rods[1].get_verts_vel()[:, 19], 0.0, tol=gs.EPS)
+    # Released, the tether flies on: its mean velocity, the velocities of the cube at its held vertices included, is
+    # damped and accelerated by gravity alone, at every substep
+    tether_vel_mean = tether.get_verts_vel().mean(dim=-2)
+    tether.remove_vertex_constraints()
+    substep_dt = dt / substeps
     for _ in range(20):
         scene.step()
+        for _ in range(substeps):
+            tether_vel_mean = math.exp(-substep_dt * damping) * tether_vel_mean
+            tether_vel_mean[:, 2] += substep_dt * gravity
+    assert_allclose(tether.get_verts_vel().mean(dim=-2), tether_vel_mean, atol=5e-12)
     assert_allclose(rods[2].get_verts_vel(), 0.0, tol=gs.EPS)
     assert_allclose(rope.get_verts_pos()[..., 0], rope_pos[..., 0], tol=gs.EPS)
 
@@ -2656,8 +2722,61 @@ def test_rod_rigid_squeezed_rod_stays_out_of_pressed_links(two_pad_gripper, ball
             segment_radius=radius,
         ),
     )
+    # Far from the others, the end vertex of a rod in a fixed corner (a box under it, one beside it), pushed into by a
+    # free cap of three boxes from above, from the other side and at its end: the vertex touches five geoms of three
+    # links, more than the contacts it keeps, three of them of the cap
+    corner_pos = np.array((1.5, 0.0, 0.1))
+    corner_boxes = (
+        ((-0.07, -0.02, -radius - 0.01), (0.008, 0.008, -radius)),
+        ((-0.07, -radius - 0.01, -0.008), (0.008, -radius, 0.008)),
+    )
+    cap_boxes = (
+        ((-0.07, -0.008, radius), (radius + 0.005, radius + 0.005, radius + 0.005)),
+        ((-0.07, radius, -0.008), (radius + 0.005, radius + 0.005, radius)),
+        ((radius, -0.008, -0.008), (radius + 0.005, radius, radius)),
+    )
+    for lower, upper in corner_boxes:
+        scene.add_entity(
+            morph=gs.morphs.Box(
+                lower=tuple(corner_pos + lower),
+                upper=tuple(corner_pos + upper),
+                fixed=True,
+            ),
+            material=gs.materials.Rigid(
+                needs_coup=True,
+                coup_friction=0.6,
+            ),
+        )
+    mjcf_cap = ET.Element("mujoco", model="cap")
+    cap_body = ET.SubElement(ET.SubElement(mjcf_cap, "worldbody"), "body", name="cap")
+    ET.SubElement(cap_body, "freejoint")
+    for lower, upper in cap_boxes:
+        half_size, center = 0.5 * (np.array(upper) - lower), 0.5 * (np.array(upper) + lower)
+        ET.SubElement(cap_body, "geom", type="box", size=" ".join(map(str, half_size)), pos=" ".join(map(str, center)))
+    cap = scene.add_entity(
+        morph=gs.morphs.MJCF(
+            file=ET.tostring(mjcf_cap, encoding="unicode"),
+            pos=tuple(corner_pos),
+        ),
+        material=gs.materials.Rigid(
+            needs_coup=True,
+            coup_friction=0.6,
+        ),
+    )
+    rod_corner = scene.add_entity(
+        morph=gs.morphs.ParameterizedRod(
+            n_vertices=4,
+            interval=0.02,
+            pos=tuple(corner_pos - (0.06, 0.0, 0.0)),
+        ),
+        material=gs.materials.Rod.Base(
+            segment_mass=0.001,
+            segment_radius=radius,
+        ),
+    )
     scene.build(n_envs=2)
     rod_held.set_verts_fixed(True, verts_idx_local=[0, 6])
+    cap.control_dofs_force([-0.2, -1.0, -1.0], [0, 1, 2])
     pads_dof = [gripper.get_joint(name).dofs_idx_local[0] for name in ("left_close", "right_close")]
     lift_dof = gripper.get_joint("lift").dofs_idx_local
     for entity in (gripper, gripper_light, gripper_held):
@@ -2679,10 +2798,21 @@ def test_rod_rigid_squeezed_rod_stays_out_of_pressed_links(two_pad_gripper, ball
     rigid_solver = scene.sim.rigid_solver
     constraint_state = rigid_solver.constraint_solver.constraint_state
     rod_state = scene.sim.rod_solver.rod_state
-    depth, held_slip, edge_depth, response_err, slot_offset = [], [], [], [], []
+    depth, held_slip, edge_depth, response_err, slot_offset, corner_depth = [], [], [], [], [], []
     for i_step in range(n_steps):
         scene.step()
         slot_offset.append(tensor_to_array(rod_slot.get_verts_pos())[..., 1])
+        # The depth of the sphere of the end vertex in each box, its radius less the signed distance of its centre
+        corner_vert_pos = rod_corner.get_verts_pos()[:, -1]
+        cap_vert_pos = gu.inv_transform_by_trans_quat(corner_vert_pos, cap.get_pos(), cap.get_quat())
+        for boxes, vert_pos in (
+            (corner_boxes, tensor_to_array(corner_vert_pos) - corner_pos),
+            (cap_boxes, tensor_to_array(cap_vert_pos)),
+        ):
+            for lower, upper in boxes:
+                dist = np.maximum(np.array(lower) - vert_pos, vert_pos - np.array(upper))
+                dist_out = np.linalg.norm(np.maximum(dist, 0.0), axis=-1) + np.minimum(dist.max(axis=-1), 0.0)
+                corner_depth.append(radius - dist_out)
         for (gripper_pressed, box_pressed, rod_pressed), held_offset_start in zip(pressed, held_offsets_start):
             verts_pos = tensor_to_array(rod_pressed.get_verts_pos())
             box_top = tensor_to_array(box_pressed.get_pos())[:, 2] + 0.5 * box_size[2]
@@ -2738,6 +2868,13 @@ def test_rod_rigid_squeezed_rod_stays_out_of_pressed_links(two_pad_gripper, ball
     assert np.max(response_err) < 5e-15
     # The rod between the walls stays centred between them, both pushing it equally
     assert np.abs(slot_offset).max() < 2e-10
+    # The cap keeps pressing the end vertex into all five boxes, and the vertex stays at their surface without flagging
+    # the environment: of the boxes of the cap it keeps the two it sinks deepest into, which the cap advancing into the
+    # third makes one of them
+    corner_depth = np.array(corner_depth).reshape((n_steps, 5, -1))
+    assert corner_depth.max() < 2e-4
+    assert corner_depth[n_settle_steps:].min() > 0.0
+    assert not scene.get_error_envs_mask().any()
 
 
 @pytest.mark.required

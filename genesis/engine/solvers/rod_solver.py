@@ -25,6 +25,7 @@ from genesis.engine.render_context import (
     SegmentationKeys,
     Shape,
 )
+from genesis.engine.solvers.rigid.abd.forward_dynamics import func_vel_at_point
 from genesis.engine.solvers.rigid.data import LinksState
 from genesis.engine.state_change import StateChange, mutates
 from genesis.grad.bridge import no_grad, register_custom_backward
@@ -54,7 +55,7 @@ class RodErrorCode(ErrorCode):
 
     INVALID_VERTEX_NAN = auto()
     OVERFLOW_ROD_CANDIDATES = auto()
-    # A vertex needing more contacts with the rigid geoms at once than it keeps (see RodRigidContacts)
+    # A vertex touching more links of the rigid geoms at once than it keeps contacts (see RodRigidContacts)
     OVERFLOW_ROD_RIGID_CONTACTS = auto()
 
 
@@ -197,10 +198,20 @@ class RodVertsState(Data, kind=DataKind.STATE, shape=(ROD_VERTS, ENVS)):
 
     pos: qd.Tensor = field((float, 3), grad=True)
     vel: qd.Tensor = field((float, 3), grad=True)
-    # A fixed vertex keeps its position at zero velocity, and its inverse mass is zero in every projection
+    # A fixed vertex keeps its position at zero velocity, and its inverse mass is zero in every projection. A vertex
+    # both fixed and constrained follows its constraint, and is at rest again once released from it. The order of the
+    # two releases matters: unfixed first, then released, it flies on at the velocity of its link; released first, then
+    # unfixed, it starts at rest.
     is_fixed: qd.Tensor = field(bool)
-    # A constrained vertex is placed at its target at the end of every substep with zero velocity. The target is given
-    # in the frame of the rigid link 'link_idx', or in the world frame for -1.
+    # A constrained vertex follows its target, given in the frame of the rigid link 'link_idx', or in the world frame
+    # for -1. Setting the constraint changes neither its position nor its velocity, which it keeps up to the next
+    # substep. It stands at the target from the start of every substep, placed by the pose the rigid solver reached for
+    # the end of the substep, so that the projections and the friction see it move with its link. The jump of a vertex
+    # attached to a target away from it is thus a displacement of its first substep, which the rod-rod friction and the
+    # stretching damping see as a move. It moves at the velocity of the link at the target, at rest for a world-frame
+    # target, which only the setter moves, and keeps that velocity once released, unless it is fixed. The velocity of
+    # the link, rather than the move over the substep, keeps the jump out of its velocity. The setters of the velocity
+    # and of the fixed vertices leave it unchanged.
     is_constrained: qd.Tensor = field(bool)
     link_idx: qd.Tensor = field(int)
     target_pos: qd.Tensor = field((float, 3), grad=True)
@@ -369,8 +380,10 @@ class RodRigidContacts(Data, kind=DataKind.SCRATCH, shape=(ROD_VERTS, ROD_RIGID_
     of a concave mesh, boxes side by side) thus make one contact, and a link of one geom the contact of the vertex with
     that geom. A point inside an edge is a contact of the vertices of the edge whose spheres miss the link, each
     resolving its share of it (see 'func_rod_rigid_contact_share' in legacy_coupler.py), and no vertex owns it. A vertex
-    keeps its first contacts, the links in their order, then the added ones. One needing more contacts at once raises
-    OVERFLOW_ROD_RIGID_CONTACTS (see RodErrorCode).
+    keeps its first contacts, the links in their order, then the added ones while it has room. A vertex touching more
+    links than it has room for raises OVERFLOW_ROD_RIGID_CONTACTS (see RodErrorCode). An added contact without room is
+    dropped instead: the vertex can then stay inside that geom by up to its penetration, the contacts kept with the link
+    pushing it out of the others alone.
     """
 
     n_contacts: qd.Tensor = field(int, shape=(ROD_VERTS, ENVS))
@@ -1151,14 +1164,19 @@ def func_gather_stretching(
 
 
 @qd.func
-def func_integrate_rod_positions(rod_state: RodState, rod_info: RodInfo):
-    """Integrate the positions and the twist angles of the rods over a substep, then compute the first corrections of
-    the stretching constraints, from multipliers starting at zero, with the inverse masses scaled by
-    'first_stretching_inv_mass_scale' (see RodInfo and 'kernel_project_rod_stretching')."""
+def func_integrate_rod_positions(rod_state: RodState, links_state: LinksState, rod_info: RodInfo):
+    """Integrate the positions and the twist angles of the rods over a substep, the constrained vertices placed at their
+    targets, then compute the first corrections of the stretching constraints, from multipliers starting at zero, with
+    the inverse masses scaled by 'first_stretching_inv_mass_scale' (see RodInfo and 'kernel_project_rod_stretching')."""
     for i_v, i_b in qd.ndrange(*rod_state.verts.pos.shape, axes=qd.static(eoa(rod_state.verts.pos))):
         rod_state.verts.pos_prev[i_v, i_b] = rod_state.verts.pos[i_v, i_b]
+        # See 'is_constrained' in RodVertsState. The vertex stays there to the end of the substep, every correction
+        # being scaled by its zero inverse mass, and its displacement is the one to its target, from which the end of
+        # the substep places it again (see func_finalize_rod_positions).
         dp = qd.Vector.zero(gs.qd_float, 3)
-        if func_is_free(i_v, i_b, rod_state):
+        if rod_state.verts.is_constrained[i_v, i_b]:
+            dp = func_constraint_target(i_v, i_b, rod_state, links_state) - rod_state.verts.pos[i_v, i_b]
+        elif func_is_free(i_v, i_b, rod_state):
             dp = rod_info.substep_dt[None] * rod_state.verts.vel[i_v, i_b]
         rod_state.verts.pos[i_v, i_b] = rod_state.verts.pos[i_v, i_b] + dp
         rod_state.verts.dp_substep[i_v, i_b] = dp
@@ -1178,9 +1196,9 @@ def func_integrate_rod_positions(rod_state: RodState, rod_info: RodInfo):
 
 
 @qd.kernel(fastcache=True)
-def kernel_integrate_rod_positions(rod_state: RodState, rod_info: RodInfo):
+def kernel_integrate_rod_positions(rod_state: RodState, links_state: LinksState, rod_info: RodInfo):
     """Integrate the positions and twist angles of the rods over a substep (see func_integrate_rod_positions)."""
-    func_integrate_rod_positions(rod_state, rod_info)
+    func_integrate_rod_positions(rod_state, links_state, rod_info)
 
 
 # The projections of the stretching and contact constraints run as a chain of kernels, each applying the corrections the
@@ -1806,11 +1824,8 @@ def kernel_project_rod_friction(rod_state: RodState, rod_info: RodInfo, rod_conf
 
 
 @qd.func
-def func_finalize_rod_positions(
-    rod_state: RodState, links_state: LinksState, rod_info: RodInfo, rod_config: qd.template()
-):
-    """Apply the last correction of the rods and the constraints of the vertices, then update the reference frames and
-    the velocities of the rods.
+def func_finalize_rod_positions(rod_state: RodState, rod_info: RodInfo, rod_config: qd.template()):
+    """Apply the last correction of the rods, then update the reference frames and the velocities of the free vertices.
 
     The velocity of a vertex is its displacement over the substep, summed from the inertial step and the corrections
     ('dp_substep'), all small, rather than the difference of its positions at both ends of the substep. In single
@@ -1836,13 +1851,8 @@ def func_finalize_rod_positions(
             dp = func_friction_correction(i_v, i_b, rod_state, rod_config)
         # The position at the end of the substep is rounded once, from its start and its whole displacement, rather
         # than once per correction
-        pos_prev = rod_state.verts.pos_prev[i_v, i_b]
         dp_substep = rod_state.verts.dp_substep[i_v, i_b] + dp
-        pos = pos_prev + dp_substep
-        if rod_state.verts.is_constrained[i_v, i_b]:
-            pos = func_constraint_target(i_v, i_b, rod_state, links_state)
-            dp_substep = pos - pos_prev
-        rod_state.verts.pos[i_v, i_b] = pos
+        rod_state.verts.pos[i_v, i_b] = rod_state.verts.pos_prev[i_v, i_b] + dp_substep
         rod_state.verts.dp_substep[i_v, i_b] = dp_substep
 
     # The reference frames follow the tangents of the edges by parallel transport
@@ -1865,20 +1875,28 @@ def func_finalize_rod_positions(
 
 @reversed_with_atomic_sums
 @qd.kernel(fastcache=True)
-def kernel_finalize_rod_positions(
-    rod_state: RodState, links_state: LinksState, rod_info: RodInfo, rod_config: qd.template()
-):
+def kernel_finalize_rod_positions(rod_state: RodState, rod_info: RodInfo, rod_config: qd.template()):
     """Apply the last correction of the rods (see func_finalize_rod_positions)."""
-    func_finalize_rod_positions(rod_state, links_state, rod_info, rod_config)
+    func_finalize_rod_positions(rod_state, rod_info, rod_config)
 
 
 @qd.func
-def func_finalize_rod_velocities(rod_state: RodState, rod_info: RodInfo, rod_config: qd.template()):
+def func_finalize_rod_velocities(
+    rod_state: RodState, links_state: LinksState, rod_info: RodInfo, rod_config: qd.template()
+):
     """Apply the constraints of the vertices to the velocities, then commit the reference frames and the rest
-    curvatures the substep computed."""
+    curvatures the substep computed.
+
+    A fixed vertex ends the substep at rest, and a constrained one at the velocity of its target (see 'is_constrained'
+    in RodVertsState).
+    """
     for i_v, i_b in qd.ndrange(*rod_state.verts.pos.shape, axes=qd.static(eoa(rod_state.verts.pos))):
         if not func_is_free(i_v, i_b, rod_state):
-            rod_state.verts.vel[i_v, i_b] = qd.Vector.zero(gs.qd_float, 3)
+            vel = qd.Vector.zero(gs.qd_float, 3)
+            i_l = rod_state.verts.link_idx[i_v, i_b]
+            if rod_state.verts.is_constrained[i_v, i_b] and i_l >= 0:
+                vel = func_vel_at_point(i_l, i_b, rod_state.verts.pos[i_v, i_b], links_state)
+            rod_state.verts.vel[i_v, i_b] = vel
 
     for i_e, i_b in qd.ndrange(*rod_state.edges.theta.shape, axes=qd.static(eoa(rod_state.edges.theta))):
         rod_state.edges.d1_ref[i_e, i_b] = rod_state.edges.d1_ref_next[i_e, i_b]
@@ -1891,9 +1909,11 @@ def func_finalize_rod_velocities(rod_state: RodState, rod_info: RodInfo, rod_con
 
 @reversed_with_atomic_sums
 @qd.kernel(fastcache=True)
-def kernel_finalize_rod_velocities(rod_state: RodState, rod_info: RodInfo, rod_config: qd.template()):
+def kernel_finalize_rod_velocities(
+    rod_state: RodState, links_state: LinksState, rod_info: RodInfo, rod_config: qd.template()
+):
     """Apply the constraints of the vertices to the velocities (see func_finalize_rod_velocities)."""
-    func_finalize_rod_velocities(rod_state, rod_info, rod_config)
+    func_finalize_rod_velocities(rod_state, links_state, rod_info, rod_config)
 
 
 # The kernels below capture the stages of a substep as graphs, in a scene without gradients (see
@@ -1909,12 +1929,14 @@ def kernel_update_rod_substep_velocities(rod_state: RodState, rod_info: RodInfo)
 
 
 @qd.kernel(graph=True, fastcache=True)
-def kernel_integrate_rod_substep(rod_state: RodState, rod_info: RodInfo, rod_config: qd.template(), errno: qd.Tensor):
+def kernel_integrate_rod_substep(
+    rod_state: RodState, links_state: LinksState, rod_info: RodInfo, rod_config: qd.template(), errno: qd.Tensor
+):
     """Integrate the positions of the rods, then find the candidate pairs of edges of the substep, as one graph.
 
     See func_integrate_rod_positions and func_update_rod_contact_candidates.
     """
-    func_integrate_rod_positions(rod_state, rod_info)
+    func_integrate_rod_positions(rod_state, links_state, rod_info)
     if qd.static(rod_config.has_broadphase):
         func_update_rod_contact_candidates(rod_state, rod_info, errno)
 
@@ -1952,8 +1974,8 @@ def kernel_finalize_rod_substep(
 
     See func_finalize_rod_positions and func_finalize_rod_velocities.
     """
-    func_finalize_rod_positions(rod_state, links_state, rod_info, rod_config)
-    func_finalize_rod_velocities(rod_state, rod_info, rod_config)
+    func_finalize_rod_positions(rod_state, rod_info, rod_config)
+    func_finalize_rod_velocities(rod_state, links_state, rod_info, rod_config)
 
 
 @no_grad
@@ -1987,10 +2009,11 @@ def kernel_set_rod_verts_vector(
                     rod_state.verts.pos[i_v, i_b][j] = values[i_b_, i_v_, j]
                     rod_state.verts.pos_prev[i_v, i_b][j] = values[i_b_, i_v_, j]
                 else:
-                    # A vertex that does not move keeps its zero velocity
-                    rod_state.verts.vel[i_v, i_b][j] = qd.select(
-                        func_is_free(i_v, i_b, rod_state), values[i_b_, i_v_, j], 0.0
-                    )
+                    # See 'is_fixed' and 'is_constrained' in RodVertsState
+                    if not rod_state.verts.is_constrained[i_v, i_b]:
+                        rod_state.verts.vel[i_v, i_b][j] = qd.select(
+                            rod_state.verts.is_fixed[i_v, i_b], 0.0, values[i_b_, i_v_, j]
+                        )
 
 
 @qd.kernel(fastcache=True)
@@ -2091,8 +2114,8 @@ def kernel_set_rod_verts_fixed(
         if i_v >= 0:
             i_b = envs_idx[i_b_]
             rod_state.verts.is_fixed[i_v, i_b] = is_fixed[i_b_, i_v_]
-            # A fixed vertex does not move, whatever its velocity was
-            if is_fixed[i_b_, i_v_]:
+            # A fixed vertex does not move, whatever its velocity was (see 'is_fixed' in RodVertsState)
+            if is_fixed[i_b_, i_v_] and not rod_state.verts.is_constrained[i_v, i_b]:
                 rod_state.verts.vel[i_v, i_b] = qd.Vector.zero(gs.qd_float, 3)
 
 
@@ -2124,6 +2147,9 @@ def kernel_set_rod_verts_constraints(
             rod_state.verts.link_idx[i_v, i_b] = link_idx
             for j in qd.static(range(3)):
                 rod_state.verts.target_pos[i_v, i_b][j] = target_pos[i_b_, i_v_, j]
+            # See 'is_fixed' in RodVertsState
+            if not is_constrained and rod_state.verts.is_fixed[i_v, i_b]:
+                rod_state.verts.vel[i_v, i_b] = qd.Vector.zero(gs.qd_float, 3)
 
 
 class RodSolver(GravityMixin, TimeBasedMixin, Solver):
@@ -2261,10 +2287,9 @@ class RodSolver(GravityMixin, TimeBasedMixin, Solver):
                     "it. Please increase the value of RodOptions' option 'multiplier_contact_candidates'."
                 ),
                 RodErrorCode.OVERFLOW_ROD_RIGID_CONTACTS: lambda: (
-                    f"A vertex of the rods needs more than {ROD_RIGID_CONTACTS_PER_VERT} contacts with the rigid geoms "
-                    "that need coupling at once, the most a vertex resolves: one per link it touches, and one more per "
-                    "geom of a link pressing it from another side. Please keep fewer coupled links overlapping at any "
-                    "point a rod reaches."
+                    f"A vertex of the rods touches more than {ROD_RIGID_CONTACTS_PER_VERT} links of the rigid geoms "
+                    "that need coupling at once, the most a vertex resolves with one contact per link. Please keep "
+                    "fewer coupled links overlapping at any point a rod reaches."
                 ),
             },
         )
@@ -2491,8 +2516,9 @@ class RodSolver(GravityMixin, TimeBasedMixin, Solver):
         # than the launches.
         # FIXME: quadrants#946 - a graph refuses the ndarrays that own a gradient, so a scene tracking gradients
         # launches the kernels one by one, which the backward pass reverses one by one too (see 'LaunchRecorder').
+        links_state = self._sim.rigid_solver.dyn_state.links
         if self._requires_grad:
-            kernel_integrate_rod_positions(self.rod_state, self.rod_info)
+            kernel_integrate_rod_positions(self.rod_state, links_state, self.rod_info)
             if self.rod_config.has_broadphase:
                 kernel_update_rod_contact_candidates(self.rod_state, self.rod_info, self.data_manager.errno)
             # See kernel_project_rod_stretching_atomic
@@ -2510,7 +2536,9 @@ class RodSolver(GravityMixin, TimeBasedMixin, Solver):
             if self.rod_config.has_edge_pairs:
                 kernel_project_rod_friction(self.rod_state, self.rod_info, self.rod_config)
         else:
-            kernel_integrate_rod_substep(self.rod_state, self.rod_info, self.rod_config, self.data_manager.errno)
+            kernel_integrate_rod_substep(
+                self.rod_state, links_state, self.rod_info, self.rod_config, self.data_manager.errno
+            )
             for i_iter in range(self._n_pbd_iters):
                 kernel_project_rod_iteration(
                     i_iter,
@@ -2524,10 +2552,9 @@ class RodSolver(GravityMixin, TimeBasedMixin, Solver):
                 kernel_project_rod_substep_friction(self.rod_state, self.rod_info, self.rod_config)
         if self.rod_config.has_rigid_contacts:
             self._rigid_coupler.project_rod_rigid_contacts()
-        links_state = self._sim.rigid_solver.dyn_state.links
         if self._requires_grad:
-            kernel_finalize_rod_positions(self.rod_state, links_state, self.rod_info, self.rod_config)
-            kernel_finalize_rod_velocities(self.rod_state, self.rod_info, self.rod_config)
+            kernel_finalize_rod_positions(self.rod_state, self.rod_info, self.rod_config)
+            kernel_finalize_rod_velocities(self.rod_state, links_state, self.rod_info, self.rod_config)
         else:
             kernel_finalize_rod_substep(self.rod_state, links_state, self.rod_info, self.rod_config)
         # The state is checked once per step, at its last substep
@@ -2598,8 +2625,9 @@ class RodSolver(GravityMixin, TimeBasedMixin, Solver):
         """
         Set the velocity of some vertices of the rods, in m/s (see 'set_verts_pos' for the arguments).
 
-        A fixed or constrained vertex keeps its zero velocity, whatever the value given, so that the rods and the MPM
-        materials it touches see it at rest.
+        A free vertex takes the value given. A fixed vertex gets zero velocity whatever the value, and a constrained one,
+        fixed or not, keeps its own (see 'is_fixed' and 'is_constrained' in RodVertsState), so that the rods and the MPM
+        materials it touches see it move as it does.
         """
         vel, verts_idx, envs_idx = self._sanitize_io_variables(
             vel, verts_idx, self.n_verts, "verts_idx", envs_idx, (3,), batched_idx=True
@@ -2635,9 +2663,10 @@ class RodSolver(GravityMixin, TimeBasedMixin, Solver):
         the rod alone out of the rigid geoms and back to where its contacts stick change no velocity, so that a vertex
         pressed into a geom at every substep, by the rod-rod contacts or the rest of its rod, keeps the velocity of the
         press while these moves hold it in place (the phantom velocity, L9 of DLO-Solver's KNOWN-LIMITATIONS). The
-        velocity read here is then about zero. It also gives the motion of a constrained vertex following its target,
-        whose kept velocity is zero. A vertex placed by the build, 'set_verts_pos' or a restore of the state has not
-        moved over any substep since, and reads zero until the next step.
+        velocity read here is then about zero. For a constrained vertex, it is the motion of its target over the
+        substep, the jump of a vertex attached to a target away from it included. A vertex placed by the build,
+        'set_verts_pos' or a restore of the state has not moved over any substep since, and reads zero until the next
+        step.
 
         It is differentiable, from the positions at the end of the step and at the start of its last substep.
         """
@@ -2690,10 +2719,11 @@ class RodSolver(GravityMixin, TimeBasedMixin, Solver):
         """
         Set whether some vertices of the rods are fixed, keeping their position at zero velocity.
 
-        Fixing a vertex sets its velocity to zero, and a vertex released starts at rest. This is part of the state,
-        which a differentiable rollout may change between two steps, and which `scene.reset()` restores as registered:
-        the vertices the morphs fix (see 'RodMixin.fixed'), unless a state was registered since with
-        `scene.reset(state)`. A rod fixed at the same vertices in every rollout takes them from its morph.
+        Fixing a vertex sets its velocity to zero, unless it is constrained (see 'is_fixed' in RodVertsState), and a
+        vertex released starts at rest. This is part of the state, which a differentiable rollout may change between
+        two steps, and which `scene.reset()` restores as registered: the vertices the morphs fix (see
+        'RodMixin.fixed'), unless a state was registered since with `scene.reset(state)`. A rod fixed at the same
+        vertices in every rollout takes them from its morph.
         """
         fixed, verts_idx, envs_idx = self._sanitize_io_variables(
             fixed, verts_idx, self.n_verts, "verts_idx", envs_idx, dtype=gs.tc_bool, batched_idx=True
@@ -2728,10 +2758,13 @@ class RodSolver(GravityMixin, TimeBasedMixin, Solver):
         """
         Constrain some vertices of the rods to target positions, or to follow a rigid link.
 
-        A constrained vertex is placed at its target at the end of every substep, with zero velocity. The constraints
-        are part of the state: a differentiable rollout may attach or release vertices between two steps, its gradient
-        flowing back to the targets, the vertex positions and the link pose they are computed from, and a reset of the
-        scene restores the constraints of its initial state.
+        A constrained vertex moves with its target from the next substep on, jumping there if it stands elsewhere, at
+        the velocity of the link at the target where it follows one. See 'is_constrained' in RodVertsState for its
+        velocity once released by 'remove_vertex_constraints'.
+
+        The constraints are part of the state: a differentiable rollout may attach or release vertices between two
+        steps, its gradient flowing back to the targets, the vertex positions and the link pose and velocity they are
+        computed from, and a reset of the scene restores the constraints of its initial state.
 
         Parameters
         ----------
