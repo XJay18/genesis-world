@@ -359,6 +359,95 @@ def test_rod_substep_velocity_grad_matches_fd(backend, show_viewer):
 
 @pytest.mark.required
 @pytest.mark.parametrize("backend", [gs.cpu, gs.gpu])
+def test_projected_bending_grad_matches_fd(backend, show_viewer):
+    n_verts, n_steps = 10, 10
+    # The substep is twice the stability limit sqrt(m l^3 / (pi r^4 E)) = 2.3 ms of the explicit bending of this rod,
+    # whose bending the projections resolve
+    scene = gs.Scene(
+        sim_options=gs.options.SimOptions(
+            dt=5e-3,
+            substeps=1,
+            requires_grad=True,
+        ),
+        rod_options=gs.options.RodOptions(
+            damping=10.0,
+            angular_damping=5.0,
+        ),
+        viewer_options=gs.options.ViewerOptions(
+            camera_pos=(0.2, -0.3, 0.6),
+            camera_lookat=(0.05, 0.0, 0.5),
+        ),
+        show_viewer=show_viewer,
+    )
+    rod = scene.add_entity(
+        morph=gs.morphs.ParameterizedRod(
+            n_vertices=n_verts,
+            interval=0.01,
+            pos=(0.0, 0.0, 0.5),
+        ),
+        material=gs.materials.Rod.Base(
+            E=1e5,
+            G=1e4,
+            segment_mass=1e-3,
+            segment_radius=0.005,
+        ),
+    )
+    scene.build()
+
+    # A cantilever held at its first edge, released from an arc bending it up by a quarter turn
+    rng = np.random.default_rng(0)
+    radius = (n_verts - 1) * 0.01 / (0.5 * np.pi)
+    angles = 0.01 / radius * np.arange(n_verts)
+    weights = torch.tensor(rng.standard_normal((n_verts, 3)), dtype=gs.tc_float, device=gs.device)
+    inputs = dict(
+        pos=torch.tensor(
+            np.stack([radius * np.sin(angles), np.zeros(n_verts), 0.5 + radius * (1.0 - np.cos(angles))], -1),
+            dtype=gs.tc_float,
+            device=gs.device,
+        ),
+        vel=torch.tensor(0.1 * rng.standard_normal((n_verts, 3)), dtype=gs.tc_float, device=gs.device),
+        theta=torch.tensor(0.3 * rng.standard_normal(n_verts - 1), dtype=gs.tc_float, device=gs.device),
+        E=torch.tensor(1e5, dtype=gs.tc_float, device=gs.device),
+        G=torch.tensor(1e4, dtype=gs.tc_float, device=gs.device),
+    )
+
+    def rollout(pos, vel, theta, E, G):
+        scene.reset()
+        rod.set_verts_fixed(True, [0, 1])
+        rod.set_position(pos)
+        rod.set_velocity(vel)
+        rod.set_edges_theta(theta)
+        rod.set_bending_stiffness(E)
+        rod.set_twisting_stiffness(G)
+        for _ in range(n_steps):
+            scene.step()
+        return (rod.get_verts_pos() * weights).sum() + (rod.get_edges_theta() ** 2).sum()
+
+    inputs_ad = {name: value.clone().requires_grad_() for name, value in inputs.items()}
+    rollout(**inputs_ad).backward()
+
+    # Directional derivatives along a random direction, with the step and the tolerance their measured floors set
+    steps_and_tols = {
+        "pos": (1e-7, 5e-9),
+        "vel": (1e-5, 1e-8),
+        "theta": (3e-5, 1e-10),
+        "E": (1e-5, 2e-7),
+        "G": (3e-4, 1e-8),
+    }
+    for name, value in inputs.items():
+        direction = torch.tensor(rng.standard_normal(value.shape), dtype=gs.tc_float, device=gs.device)
+        step, tol = steps_and_tols[name]
+        eps = step * value if name in ("E", "G") else step
+        with torch.no_grad():
+            loss_plus = rollout(**{**inputs, name: value + eps * direction})
+            loss_minus = rollout(**{**inputs, name: value - eps * direction})
+        grad_fd = (loss_plus - loss_minus) / (2.0 * eps)
+        grad_ad = (inputs_ad[name].grad * direction).sum()
+        assert abs(grad_ad - grad_fd) <= tol * abs(grad_fd), name
+
+
+@pytest.mark.required
+@pytest.mark.parametrize("backend", [gs.cpu, gs.gpu])
 def test_rod_contact_outside_candidates_grad_matches_fd(backend, show_viewer):
     n_verts_b, n_verts_a, dent, n_steps = 21, 11, 0.005, 3
     # Three vertices of the rod B are thrown down so that integrating them dents it, and the inextensibility pulls them

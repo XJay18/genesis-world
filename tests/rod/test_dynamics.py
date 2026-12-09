@@ -4,6 +4,7 @@ import xml.etree.ElementTree as ET
 import numpy as np
 import pytest
 import torch
+from scipy.optimize import minimize
 
 import genesis as gs
 import genesis.utils.geom as gu
@@ -229,6 +230,65 @@ def test_stiff_extensible_rod_hangs_at_its_stretch_at_long_substeps(n_pbd_iters,
         strain_ratio = strain / strain_static
         assert ((strain_ratio >= 1.0) & (strain_ratio < 2e1)).all()
         assert_allclose(rod.get_verts_vel(), 0.0, atol=2e-8)
+
+
+@pytest.mark.required
+@pytest.mark.parametrize("n_pbd_iters", [100, 10])
+def test_stiff_cantilever_settles_at_its_bend_at_long_substeps(n_pbd_iters, show_viewer):
+    dt, gravity = 5e-3, -9.81
+    scene = gs.Scene(
+        sim_options=gs.options.SimOptions(
+            dt=dt,
+            substeps=1,
+            gravity=(0.0, 0.0, gravity),
+        ),
+        rod_options=gs.options.RodOptions(
+            damping=30.0,
+            n_pbd_iters=n_pbd_iters,
+        ),
+        viewer_options=gs.options.ViewerOptions(
+            camera_pos=(0.04, -0.2, 0.5),
+            camera_lookat=(0.04, 0.0, 0.48),
+        ),
+        show_viewer=show_viewer,
+    )
+    # A stiff cantilever clamped at its first edge, released straight. Its substep is twice the stability limit
+    # sqrt(m l^3 / (pi r^4 E)) = 2.3 ms of a bending force integrated explicitly.
+    n_verts, interval, mass, radius, stiffness = 8, 0.01, 1e-3, 0.005, 1e5
+    rod = scene.add_entity(
+        morph=gs.morphs.ParameterizedRod(
+            n_vertices=n_verts,
+            interval=interval,
+            pos=(0.0, 0.0, 0.5),
+            fixed=(0, 1),
+        ),
+        material=gs.materials.Rod.Base(
+            E=stiffness,
+            segment_mass=mass,
+            segment_radius=radius,
+        ),
+    )
+    scene.build()
+    for _ in range(150):
+        scene.step()
+
+    # The static bend minimizes the bending energy E pi r^4 / (8 l) |kb|^2 of each hinge, |kb| = 2 tan(phi / 2) for a
+    # turning angle phi between its edges, plus the weight of the vertices, over the angles of the free edges
+    def energy(edges_angle):
+        angles = np.concatenate(([0.0], edges_angle))
+        bending = stiffness * math.pi * radius**4 / (8.0 * interval) * (2.0 * np.tan(0.5 * np.diff(angles))) ** 2
+        return 1e6 * (bending.sum() - mass * gravity * interval * np.cumsum(np.sin(angles)).sum())
+
+    edges_angle = minimize(energy, np.zeros(n_verts - 2), method="BFGS").x
+    edges = interval * np.stack([np.cos(edges_angle), np.zeros(n_verts - 2), np.sin(edges_angle)], axis=-1)
+    pos_static = np.concatenate(
+        [tensor_to_array(rod.init_positions[:2]), tensor_to_array(rod.init_positions[1]) + np.cumsum(edges, axis=0)]
+    )
+    # The projections converge on the bend at 100 of them, up to the error of the multipliers of the bending, which each
+    # projection steps along the derivative of the curvature at its own positions. Ten leave the rod softer than its
+    # material
+    assert_allclose(rod.get_verts_pos(), pos_static, atol=1e-4 if n_pbd_iters == 100 else 2e-3)
+    assert_allclose(rod.get_verts_vel(), 0.0, atol=1e-5)
 
 
 @pytest.mark.required

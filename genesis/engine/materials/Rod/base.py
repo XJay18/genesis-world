@@ -35,10 +35,16 @@ class Base(Material["RodEntity"]):
         stretching_damping / K seconds. Zero keeps the stretching elastic. It leaves an inextensible rod unchanged.
         Default is 0.
     E : float, optional
-        Bending stiffness, the Young's modulus of the rod in bending, in Pa. Zero disables bending. A stiff value needs
-        a short substep: the bending stays stable while E < m l^3 / (pi r^4 dt^2), with m the mass of a vertex, l the
-        length of its edges, r the radius of the rod and dt the substep. At a given linear density, halving the edges
-        thus takes a substep four times shorter. Default is 1e6.
+        Bending stiffness, the Young's modulus of the rod in bending, in Pa. Zero disables bending. A force integrated
+        explicitly bends the rod while E < m l^3 / (pi r^4 dt^2) about, with m the mass of a vertex, l the length of its
+        edges, r the radius of the rod and dt the substep. Where a rod of the scene is stiffer than 0.56 times that
+        value, three quarters of the substep it allows, the projections of each substep resolve the bending of all the
+        rods instead, as a compliant constraint before the stretching, which stays stable at any substep. The rods then
+        settle at their bend, but a few projections leave them softer than their material and stretch an inextensible
+        rod, the more so the longer the substep: more projections or a shorter substep bring them closer (see
+        'n_pbd_iters'). The scene chooses at build from the stiffness of its materials, so that setting a stiffer one
+        afterwards beyond what the explicit bending allows raises an error. At a given linear density, halving the
+        edges takes a substep four times shorter to keep the bending explicit. Default is 1e6.
     G : float, optional
         Twisting stiffness, the shear modulus of the rod, in Pa, about the twist the rod is built with: an open rod is
         at rest untwisted, a loop at the twist its shape imposes on it, so that every rod starts at rest. Zero disables
