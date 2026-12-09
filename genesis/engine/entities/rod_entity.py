@@ -138,8 +138,8 @@ class RodEntity(Entity):
         Set the velocity of every vertex of the rod, or one velocity shared by all of them.
 
         The shape of the value is read as in 'set_position': shape ([M,] n_verts, 3) sets every vertex, shape (3,),
-        (M, 3) or (M, 1, 3) is shared by the vertices. A fixed or constrained vertex keeps its zero velocity (see
-        'RodSolver.set_verts_vel').
+        (M, 3) or (M, 1, 3) is shared by the vertices. A fixed vertex gets zero velocity and a constrained one, fixed or
+        not, keeps its own (see 'RodSolver.set_verts_vel').
 
         Parameters
         ----------
@@ -182,7 +182,8 @@ class RodEntity(Entity):
         """
         Set the velocity of some vertices, in m/s (see 'set_verts_pos' for the arguments).
 
-        A fixed or constrained vertex keeps its zero velocity (see 'RodSolver.set_verts_vel').
+        A fixed vertex gets zero velocity and a constrained one, fixed or not, keeps its own (see
+        'RodSolver.set_verts_vel').
         """
         verts_idx = self._get_global_idx(verts_idx_local, self.n_verts, self._v_start, unsafe=True, batched_idx=True)
         self._solver.set_verts_vel(vels, verts_idx, envs_idx)
@@ -330,7 +331,8 @@ class RodEntity(Entity):
         """
         Set whether some vertices are fixed, keeping their position at zero velocity.
 
-        Fixing a vertex sets its velocity to zero. This is part of the state (see 'RodSolver.set_verts_fixed').
+        Fixing a vertex that is not constrained sets its velocity to zero. This is part of the state (see
+        'RodSolver.set_verts_fixed').
 
         Parameters
         ----------
@@ -369,8 +371,9 @@ class RodEntity(Entity):
         """
         Constrain some vertices to target positions, or to follow a rigid link.
 
-        A constrained vertex is placed at its target at the end of every substep, with zero velocity. This is part of
-        the state, which a differentiable rollout may change between two steps (see 'RodSolver.set_vertex_constraints').
+        A constrained vertex moves with its target from the next substep on, at the velocity of the link at the target
+        where it follows one. This is part of the state, which a differentiable rollout may change between two steps
+        (see 'RodSolver.set_vertex_constraints' for the velocity of a vertex released).
 
         Parameters
         ----------

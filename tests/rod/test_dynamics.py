@@ -653,13 +653,15 @@ def test_straight_rest_state(show_viewer):
 @pytest.mark.debug(True)
 @pytest.mark.parametrize("backend", [gs.cpu])
 def test_vertex_constraints_reset_with_state(show_viewer):
+    dt, substeps, damping, gravity = 1e-3, 5, 10.0, -9.81
     scene = gs.Scene(
         sim_options=gs.options.SimOptions(
-            dt=1e-3,
-            substeps=5,
+            dt=dt,
+            substeps=substeps,
+            gravity=(0.0, 0.0, gravity),
         ),
         rod_options=gs.options.RodOptions(
-            damping=10.0,
+            damping=damping,
             angular_damping=5.0,
             vis=gs.options.RodVisOptions(
                 constraints=True,
@@ -688,6 +690,17 @@ def test_vertex_constraints_reset_with_state(show_viewer):
             rho=1e5,
         ),
     )
+    # A cube moving and spinning freely, which no rod collides with
+    cube = scene.add_entity(
+        morph=gs.morphs.Box(
+            pos=(0.3, 0.6, 0.5),
+            size=(0.04, 0.04, 0.04),
+        ),
+        material=gs.materials.Rigid(
+            needs_coup=False,
+            gravity_compensation=1.0,
+        ),
+    )
     rods = [
         scene.add_entity(
             morph=gs.morphs.ParameterizedRod(
@@ -713,6 +726,17 @@ def test_vertex_constraints_reset_with_state(show_viewer):
             interval=0.01,
             axis="y",
             pos=(0.01, -0.31, 0.31),
+        ),
+        material=gs.materials.Rod.Base(
+            segment_radius=0.005,
+        ),
+    )
+    # A short rope the cube holds by two of its vertices
+    tether = scene.add_entity(
+        morph=gs.morphs.ParameterizedRod(
+            n_vertices=3,
+            interval=0.01,
+            pos=(0.3, 0.6, 0.53),
         ),
         material=gs.materials.Rod.Base(
             segment_radius=0.005,
@@ -764,11 +788,32 @@ def test_vertex_constraints_reset_with_state(show_viewer):
     for rod, rod_is_kinematic_built in zip(rods, is_kinematic_built):
         assert_equal(rod.get_verts_kinematic(), rod_is_kinematic_built)
     rods[1].set_verts_fixed(True, 2, envs_idx=1)
+    # The vertex the box holds is fixed as well, which the constraint overrides
+    rods[1].set_verts_fixed(True, 19)
     rods[1].set_vertex_constraints(19, link=box.base_link)
     shift = torch.tensor((0.0, 0.0, 0.05), dtype=gs.tc_float, device=gs.device)
     rods[1].set_verts_pos(pos_init[1] + shift)
+    # The tether is attached 1 cm above where it lies, and jumps there
+    cube.set_dofs_velocity((0.2, -0.1, 0.1, 2.0, -3.0, 5.0))
+    tether_pos_init = tether.get_verts_pos()
+    tether_offset = torch.tensor((0.0, 0.0, 0.01), dtype=gs.tc_float, device=gs.device)
+    tether.set_vertex_constraints([0, 1], target_poss=tether_pos_init[:, :2] + tether_offset, link=cube.base_link)
+    tether_edge_length = torch.linalg.norm(tether_pos_init[:, 2] - tether_pos_init[:, 1], dim=-1)
+    held_verts = ((rods[1], [19], box), (tether, [0, 1], cube))
     for _ in range(20):
         scene.step()
+        # The constrained vertices move at the velocity of their link where they stand, the step of the attach included
+        for rod, verts_idx, link_entity in held_verts:
+            verts_pos = rod.get_verts_pos()[:, verts_idx]
+            verts_vel = link_entity.get_vel()[:, None] + torch.linalg.cross(
+                link_entity.get_ang()[:, None], verts_pos - link_entity.get_pos()[:, None]
+            )
+            # Both sides round the same velocities, under 0.5 m/s, in a different order: about two ulp of them apart
+            assert_allclose(rod.get_verts_vel()[:, verts_idx], verts_vel, atol=1e-16)
+        # The projections see the held vertices move with the cube, so that the free edge ends every substep at its
+        # length, up to the rounding of its coordinates of about 0.5 m: about two ulp of them
+        tether_pos = tether.get_verts_pos()
+        assert_allclose(torch.linalg.norm(tether_pos[:, 2] - tether_pos[:, 1], dim=-1), tether_edge_length, atol=2e-16)
     assert_allclose(rods[0].get_verts_pos()[:, :2], pos_init[0][:, :2], tol=gs.EPS)
     assert_allclose(rods[1].get_verts_pos()[1, 2], pos_init[1][1, 2] + shift, tol=gs.EPS)
     assert_allclose(rods[2].get_verts_pos(), pos_init[2], tol=gs.EPS)
@@ -782,24 +827,45 @@ def test_vertex_constraints_reset_with_state(show_viewer):
     (constrained_points,) = scene.sim.render_context.get_markers()
     assert_allclose(
         constrained_points.pos,
-        torch.cat([*(rod.get_verts_pos() for rod in rods), rope.get_verts_pos()], dim=-2),
+        torch.cat([*(rod.get_verts_pos() for rod in rods), rope.get_verts_pos(), tether.get_verts_pos()], dim=-2),
         tol=gs.EPS,
     )
     assert_equal(
         constrained_points.is_active,
-        torch.cat([*(rod.get_verts_kinematic() for rod in rods), rope.get_verts_kinematic()], dim=-1),
+        torch.cat(
+            [*(rod.get_verts_kinematic() for rod in rods), rope.get_verts_kinematic(), tether.get_verts_kinematic()],
+            dim=-1,
+        ),
     )
 
-    # The vertices fixed by the morphs, by the setter and while moving, and the constrained one, keep their zero
-    # velocity whatever velocity the rods are given, so that the rope lying on the fixed rod stays where it lies
+    # The vertices fixed by the morphs, by the setter and while moving keep their zero velocity whatever velocity the
+    # rods are given, so that the rope lying on the fixed rod stays where it lies, and the constrained ones the velocity
+    # of their link, fixed or not
     rope_pos = rope.get_verts_pos()
-    for rod in rods:
+    held_verts_vel = [rod.get_verts_vel()[:, verts_idx] for rod, verts_idx, _ in held_verts]
+    for rod in (*rods, tether):
         rod.set_velocity((0.5, 0.0, 0.0))
-    rods[1].set_verts_fixed(True, 5)
-    for rod in rods:
-        assert_allclose(rod.get_verts_vel()[rod.get_verts_kinematic()], 0.0, tol=gs.EPS)
+    rods[1].set_verts_fixed(True, [5, 19])
+    is_fixed = [rod.get_verts_kinematic() for rod in rods]
+    is_fixed[1][:, 19] = False
+    for rod, rod_is_fixed in zip(rods, is_fixed):
+        assert_allclose(rod.get_verts_vel()[rod_is_fixed], 0.0, tol=gs.EPS)
+    for (rod, verts_idx, _), verts_vel in zip(held_verts, held_verts_vel):
+        assert_allclose(rod.get_verts_vel()[:, verts_idx], verts_vel, tol=gs.EPS)
+    # The vertex the box holds, fixed too, stops once released
+    rods[1].remove_vertex_constraints(19)
+    assert_allclose(rods[1].get_verts_vel()[:, 19], 0.0, tol=gs.EPS)
+    # Released, the tether flies on: its mean velocity, the velocities of the cube at its held vertices included, is
+    # damped and accelerated by gravity alone, at every substep
+    tether_vel_mean = tether.get_verts_vel().mean(dim=-2)
+    tether.remove_vertex_constraints()
+    substep_dt = dt / substeps
     for _ in range(20):
         scene.step()
+        for _ in range(substeps):
+            tether_vel_mean = math.exp(-substep_dt * damping) * tether_vel_mean
+            tether_vel_mean[:, 2] += substep_dt * gravity
+    assert_allclose(tether.get_verts_vel().mean(dim=-2), tether_vel_mean, atol=5e-12)
     assert_allclose(rods[2].get_verts_vel(), 0.0, tol=gs.EPS)
     assert_allclose(rope.get_verts_pos()[..., 0], rope_pos[..., 0], tol=gs.EPS)
 
