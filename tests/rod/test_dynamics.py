@@ -96,13 +96,15 @@ def test_morphs_fall_freely_at_rest_shape(precision, height, tol_pos, tol_vel, a
     gap = np.where(is_loop, np.minimum(gap, n_verts_rod - gap), gap)
     assert scene.rod_solver.n_edge_pairs == np.count_nonzero((edges_rod[i_a] != edges_rod[i_b]) | (gap >= 3))
     pos_init = [rod.get_verts_pos() for rod in rods]
-    energy_init = [rod.get_energy() for rod in rods]
-    for energy in energy_init:
-        assert_allclose(energy, 0.0, tol=gs.EPS)
+    for rod in rods:
+        assert_allclose(rod.get_energy(), 0.0, tol=gs.EPS)
     # Setting a rod leaves the others as they are, down to the frames of their edges
+    state_init = scene.rod_solver.get_state().arrays
     rods[0].set_position(pos_init[0])
-    for rod, energy in zip(rods[1:], energy_init[1:]):
-        assert_equal(rod.get_energy(), energy)
+    state = scene.rod_solver.get_state().arrays
+    assert_equal(state["rod_state.verts.pos"], state_init["rod_state.verts.pos"])
+    for name in ("rod_state.edges.d1_ref", "rod_state.edges.d2_ref"):
+        assert_equal(state[name][rods[1].e_start :], state_init[name][rods[1].e_start :])
 
     # Every rod starts at its rest shape, so only the damped gravity acts and every vertex follows the same fall
     n_steps = 20
