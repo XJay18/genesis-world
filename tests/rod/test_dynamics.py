@@ -2645,8 +2645,61 @@ def test_rod_rigid_squeezed_rod_stays_out_of_pressed_links(two_pad_gripper, ball
             segment_radius=radius,
         ),
     )
+    # Far from the others, the end vertex of a rod in a fixed corner (a box under it, one beside it), pushed into by a
+    # free cap of three boxes from above, from the other side and at its end: the vertex touches five geoms of three
+    # links, more than the contacts it keeps, three of them of the cap
+    corner_pos = np.array((1.5, 0.0, 0.1))
+    corner_boxes = (
+        ((-0.07, -0.02, -radius - 0.01), (0.008, 0.008, -radius)),
+        ((-0.07, -radius - 0.01, -0.008), (0.008, -radius, 0.008)),
+    )
+    cap_boxes = (
+        ((-0.07, -0.008, radius), (radius + 0.005, radius + 0.005, radius + 0.005)),
+        ((-0.07, radius, -0.008), (radius + 0.005, radius + 0.005, radius)),
+        ((radius, -0.008, -0.008), (radius + 0.005, radius, radius)),
+    )
+    for lower, upper in corner_boxes:
+        scene.add_entity(
+            morph=gs.morphs.Box(
+                lower=tuple(corner_pos + lower),
+                upper=tuple(corner_pos + upper),
+                fixed=True,
+            ),
+            material=gs.materials.Rigid(
+                needs_coup=True,
+                coup_friction=0.6,
+            ),
+        )
+    mjcf_cap = ET.Element("mujoco", model="cap")
+    cap_body = ET.SubElement(ET.SubElement(mjcf_cap, "worldbody"), "body", name="cap")
+    ET.SubElement(cap_body, "freejoint")
+    for lower, upper in cap_boxes:
+        half_size, center = 0.5 * (np.array(upper) - lower), 0.5 * (np.array(upper) + lower)
+        ET.SubElement(cap_body, "geom", type="box", size=" ".join(map(str, half_size)), pos=" ".join(map(str, center)))
+    cap = scene.add_entity(
+        morph=gs.morphs.MJCF(
+            file=ET.tostring(mjcf_cap, encoding="unicode"),
+            pos=tuple(corner_pos),
+        ),
+        material=gs.materials.Rigid(
+            needs_coup=True,
+            coup_friction=0.6,
+        ),
+    )
+    rod_corner = scene.add_entity(
+        morph=gs.morphs.ParameterizedRod(
+            n_vertices=4,
+            interval=0.02,
+            pos=tuple(corner_pos - (0.06, 0.0, 0.0)),
+        ),
+        material=gs.materials.Rod.Base(
+            segment_mass=0.001,
+            segment_radius=radius,
+        ),
+    )
     scene.build(n_envs=2)
     rod_held.set_verts_fixed(True, verts_idx_local=[0, 6])
+    cap.control_dofs_force([-0.2, -1.0, -1.0], [0, 1, 2])
     pads_dof = [gripper.get_joint(name).dofs_idx_local[0] for name in ("left_close", "right_close")]
     lift_dof = gripper.get_joint("lift").dofs_idx_local
     for entity in (gripper, gripper_light, gripper_held):
@@ -2668,10 +2721,21 @@ def test_rod_rigid_squeezed_rod_stays_out_of_pressed_links(two_pad_gripper, ball
     rigid_solver = scene.sim.rigid_solver
     constraint_state = rigid_solver.constraint_solver.constraint_state
     rod_state = scene.sim.rod_solver.rod_state
-    depth, held_slip, edge_depth, response_err, slot_offset = [], [], [], [], []
+    depth, held_slip, edge_depth, response_err, slot_offset, corner_depth = [], [], [], [], [], []
     for i_step in range(n_steps):
         scene.step()
         slot_offset.append(tensor_to_array(rod_slot.get_verts_pos())[..., 1])
+        # The depth of the sphere of the end vertex in each box, its radius less the signed distance of its centre
+        corner_vert_pos = rod_corner.get_verts_pos()[:, -1]
+        cap_vert_pos = gu.inv_transform_by_trans_quat(corner_vert_pos, cap.get_pos(), cap.get_quat())
+        for boxes, vert_pos in (
+            (corner_boxes, tensor_to_array(corner_vert_pos) - corner_pos),
+            (cap_boxes, tensor_to_array(cap_vert_pos)),
+        ):
+            for lower, upper in boxes:
+                dist = np.maximum(np.array(lower) - vert_pos, vert_pos - np.array(upper))
+                dist_out = np.linalg.norm(np.maximum(dist, 0.0), axis=-1) + np.minimum(dist.max(axis=-1), 0.0)
+                corner_depth.append(radius - dist_out)
         for (gripper_pressed, box_pressed, rod_pressed), held_offset_start in zip(pressed, held_offsets_start):
             verts_pos = tensor_to_array(rod_pressed.get_verts_pos())
             box_top = tensor_to_array(box_pressed.get_pos())[:, 2] + 0.5 * box_size[2]
@@ -2727,6 +2791,13 @@ def test_rod_rigid_squeezed_rod_stays_out_of_pressed_links(two_pad_gripper, ball
     assert np.max(response_err) < 5e-15
     # The rod between the walls stays centred between them, both pushing it equally
     assert np.abs(slot_offset).max() < 2e-10
+    # The cap keeps pressing the end vertex into all five boxes, and the vertex stays at their surface without flagging
+    # the environment: of the boxes of the cap it keeps the two it sinks deepest into, which the cap advancing into the
+    # third makes one of them
+    corner_depth = np.array(corner_depth).reshape((n_steps, 5, -1))
+    assert corner_depth.max() < 2e-4
+    assert corner_depth[n_settle_steps:].min() > 0.0
+    assert not scene.get_error_envs_mask().any()
 
 
 @pytest.mark.required

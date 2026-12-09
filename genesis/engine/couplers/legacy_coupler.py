@@ -3820,7 +3820,7 @@ def func_project_rod_rigid_normal(
     The points of the edges and of the sphere of every vertex are searched in every geom near it in parallel (see
     RodRigidSlots), each vertex then keeps its contacts with each link, its first contacts in the order of the links,
     and the contacts kept are evaluated again in parallel, so that the gradient flows through their evaluations alone.
-    A vertex needing more contacts than it keeps flags OVERFLOW_ROD_RIGID_CONTACTS in `errno` (see RodErrorCode).
+    A vertex touching more links than it keeps contacts flags OVERFLOW_ROD_RIGID_CONTACTS (see 'RodRigidContacts').
 
     Each vertex takes the impulses of its contacts alone, as if their points were at the vertex, and its contacts are
     solved together, each impulse non-negative (see 'func_solve_nonnegative'). A vertex pressed by two geoms from
@@ -4039,8 +4039,10 @@ def func_project_rod_rigid_normal(
                             # A contact the earlier passes kept with the link takes this one out of the geom where its
                             # move out along its own normal covers it
                             is_pressing = True
+                            is_link_held = False
                             for i_c in qd.static(range(N_CONTACTS_MAX)):
                                 if i_c < n_contacts_kept and contacts_link_idx[i_c] == i_l:
+                                    is_link_held = True
                                     normal_kept = qd.Vector(
                                         [contacts_normal[i_c, 0], contacts_normal[i_c, 1], contacts_normal[i_c, 2]]
                                     )
@@ -4055,9 +4057,14 @@ def func_project_rod_rigid_normal(
                                 or (is_sphere and not is_sphere_link)
                                 or (is_sphere == is_sphere_link and penetration_share > penetration_share_link)
                             )
+                            # A further geom of a link the vertex holds only refines the link's kept contacts, the
+                            # earlier passes having kept the best ones, and is dropped without room: whether it presses
+                            # the vertex can turn on a margin at rounding level, which a flag would turn into a stopped
+                            # environment. A link the vertex holds no contact with is lost and flags the environment.
                             if is_kept and i_c_link < 0 and n_contacts >= N_CONTACTS_MAX:
                                 is_kept = False
-                                is_overflow = True
+                                if not is_link_held:
+                                    is_overflow = True
                             if is_kept:
                                 if i_c_link < 0:
                                     i_c_link = n_contacts
