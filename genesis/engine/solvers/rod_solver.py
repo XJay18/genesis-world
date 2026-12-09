@@ -2473,12 +2473,12 @@ class RodSolver(GravityMixin, TimeBasedMixin, Solver):
         substep, and return whether some rod is stiffer, in which case the projections resolve the bending of every rod.
 
         The explicit bending of a hinge is stable while E < m l^3 / (pi r^4 dt^2), about, with m the mass of its
-        lightest vertex, l the length of its edges, r the radius of the rod and dt the substep (see the material): the
+        lightest vertex that its morph does not fix, l the length of its edges, r the radius of the rod and dt the substep (see the material): the
         limit counts the shorter of its two edges twice and the rest length of the hinge once, and sits at 0.75 times
         that substep, the measured limit being 0.95 to 1.2 times it (0.85 at a twisting stiffness of three times the
         bending stiffness, whose forces on the vertices add to the bending). The scene is decided at build from the
-        stiffness of the materials, which a later stiffness past the limit of a scene built without the projection
-        cannot change (see 'set_rods_stiffness').
+        stiffness of the materials and the vertices the morphs fix, which a later stiffness past the limit of a scene
+        built without the projection cannot change (see 'set_rods_stiffness'), nor a vertex freed later.
         """
         rods_stiffness = []
         for entity in self._entities:
@@ -2496,6 +2496,11 @@ class RodSolver(GravityMixin, TimeBasedMixin, Solver):
                 verts_edges_length = np.zeros(n_verts)
                 np.add.at(verts_edges_length, edges_verts.reshape(-1), np.repeat(edges_length, 2))
                 verts_mass = 0.5 * entity.material.linear_density * verts_edges_length
+            # A vertex the morph fixes never moves, nor does a hinge whose vertices it all fixes
+            verts_is_fixed = np.full(n_verts, entity.morph.fixed is True)
+            if not isinstance(entity.morph.fixed, bool):
+                verts_is_fixed[list(entity.morph.fixed)] = True
+            verts_mass = np.where(verts_is_fixed, math.inf, verts_mass)
             hinges_stiffness = (
                 0.5625
                 * verts_mass[hinges_verts].min(axis=-1)
