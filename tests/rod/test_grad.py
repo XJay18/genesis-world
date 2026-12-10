@@ -380,8 +380,8 @@ def test_projected_bending_grad_matches_fd(is_loop, backend, show_viewer):
         ),
         show_viewer=show_viewer,
     )
-    # A cantilever straight at rest, or a loop curved at rest whose hinges take the five colors of the projection of
-    # the bending of a loop
+    # A cantilever straight at rest, or a loop curved at rest, whose last hinge takes a fourth color in the projection
+    # of the bending
     if is_loop:
         morph = gs.morphs.ParameterizedRod(
             type="circle",
@@ -444,15 +444,14 @@ def test_projected_bending_grad_matches_fd(is_loop, backend, show_viewer):
     # Directional derivatives along a random direction, with the step and the tolerance their measured floors
     # |ad - fd| / (1 + |fd|) set. The twist angles of the edges follow the bending in the projections at an inertia
     # raised in proportion to the twisting stiffness, whose inverse curves the rollout of the cantilever along it, and
-    # calls for a shorter step. The derivatives check how the twist angles enter the projections, not which way they
-    # turn: the spinning rod (test_spinning_rod_keeps_angular_momentum) is the test that catches a twist of the wrong
-    # sign
+    # calls for a shorter step. The derivatives check how the twist angles enter the projections, and the angular
+    # momentum a spinning rod curved at rest keeps checks the way they turn
     if is_loop:
         steps_and_tols = {
             "pos": (9e-8, 2e-8),
             "vel": (3e-5, 2e-9),
-            "theta": (9e-5, 2e-9),
-            "E": (9e-5, 1e-9),
+            "theta": (9e-5, 1e-9),
+            "E": (9e-5, 5e-10),
             "G": (3e-3, 1e-10),
         }
     else:
