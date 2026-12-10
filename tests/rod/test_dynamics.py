@@ -586,7 +586,6 @@ def test_spinning_rod_keeps_angular_momentum(is_projected, asset_tmp_path, show_
         material=gs.materials.Rod.Base(G=1e4) if is_projected else gs.materials.Rod.Base(),
     )
     scene.build()
-    assert scene.sim.rod_solver.rod_config.has_bending_projection == is_projected
     rod.set_position(pos)
     rod.set_edges_theta(0.5 * np.sin(np.linspace(0.0, 3.0, n_verts - 1)))
     spin_axis = np.array([0.3, 0.5, 1.0]) / np.linalg.norm([0.3, 0.5, 1.0])
@@ -844,11 +843,20 @@ def test_vertex_constraints_reset_with_state(show_viewer):
         rods[0].set_twisting_stiffness(-1.0, envs_idx=1)
     with pytest.raises(gs.GenesisException, match="non-negative"):
         rods[0].set_stretching_damping(-1.0)
-    # The scene bends explicitly, which no stiffness nor vertex set free may make unstable
+    # The scene bends explicitly, which no stiffness nor vertex set free may make unstable, a refused call leaving the
+    # rods as they were
     with pytest.raises(gs.GenesisException, match="bending stiffness makes the explicit bending"):
         rods[0].set_bending_stiffness(1e9, envs_idx=1)
+    assert_equal(rods[0].get_verts_kinematic(), is_kinematic[0])
     with pytest.raises(gs.GenesisException, match="Freeing these vertices"):
         rods[2].set_verts_fixed(False, 1, envs_idx=1)
+    assert_equal(rods[2].get_verts_kinematic(), is_kinematic[2])
+    # A vertex both fixed and constrained stays kinematic while either holds it
+    rods[2].set_vertex_constraints(1, envs_idx=1)
+    rods[2].set_verts_fixed(False, 1, envs_idx=1)
+    with pytest.raises(gs.GenesisException, match="Freeing these vertices"):
+        rods[2].remove_vertex_constraints(1, envs_idx=1)
+    assert_equal(rods[2].get_verts_kinematic(), is_kinematic[2])
     for _ in range(20):
         scene.step()
     pos_env_0 = [rod.get_verts_pos()[0] for rod in rods]

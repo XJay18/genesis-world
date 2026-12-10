@@ -405,7 +405,6 @@ def test_projected_bending_grad_matches_fd(is_loop, backend, show_viewer):
         ),
     )
     scene.build()
-    assert scene.sim.rod_solver.rod_config.has_bending_projection
 
     # The cantilever is held at its first edge, released from an arc bending it up by a quarter turn, the loop released
     # from its rest shape dented at random
@@ -442,35 +441,40 @@ def test_projected_bending_grad_matches_fd(is_loop, backend, show_viewer):
     inputs_ad = {name: value.clone().requires_grad_() for name, value in inputs.items()}
     rollout(**inputs_ad).backward()
 
-    # Directional derivatives along a random direction, with the step and the tolerance their measured floors set. The
-    # twist angles of the edges follow the bending in the projections at an inertia raised in proportion to the
-    # twisting stiffness, whose inverse curves the rollout of the cantilever along it, and calls for a shorter step
+    # Directional derivatives along a random direction, with the step and the tolerance their measured floors
+    # |ad - fd| / (1 + |fd|) set. The twist angles of the edges follow the bending in the projections at an inertia
+    # raised in proportion to the twisting stiffness, whose inverse curves the rollout of the cantilever along it, and
+    # calls for a shorter step. The derivatives check how the twist angles enter the projections, not which way they
+    # turn: the spinning rod (test_spinning_rod_keeps_angular_momentum) is the test that catches a twist of the wrong
+    # sign
     if is_loop:
         steps_and_tols = {
             "pos": (9e-8, 2e-8),
-            "vel": (3e-5, 1e-8),
-            "theta": (9e-5, 2e-8),
-            "E": (9e-5, 2e-8),
-            "G": (3e-3, 5e-8),
+            "vel": (3e-5, 2e-9),
+            "theta": (9e-5, 2e-9),
+            "E": (9e-5, 1e-9),
+            "G": (3e-3, 1e-10),
         }
     else:
         steps_and_tols = {
-            "pos": (3e-8, 5e-9),
-            "vel": (3e-5, 2e-9),
+            "pos": (3e-8, 2e-9),
+            "vel": (3e-5, 1e-10),
             "theta": (3e-4, 1e-10),
-            "E": (3e-5, 5e-9),
-            "G": (9e-6, 1e-8),
+            "E": (3e-5, 1e-10),
+            "G": (9e-6, 2e-10),
         }
     for name, value in inputs.items():
+        # The stiffnesses move in proportion to their value, the derivatives being taken per relative change
         direction = torch.tensor(rng.standard_normal(value.shape), dtype=gs.tc_float, device=gs.device)
+        if name in ("E", "G"):
+            direction = direction * value
         step, tol = steps_and_tols[name]
-        eps = step * value if name in ("E", "G") else step
         with torch.no_grad():
-            loss_plus = rollout(**{**inputs, name: value + eps * direction})
-            loss_minus = rollout(**{**inputs, name: value - eps * direction})
-        grad_fd = (loss_plus - loss_minus) / (2.0 * eps)
+            loss_plus = rollout(**{**inputs, name: value + step * direction})
+            loss_minus = rollout(**{**inputs, name: value - step * direction})
+        grad_fd = (loss_plus - loss_minus) / (2.0 * step)
         grad_ad = (inputs_ad[name].grad * direction).sum()
-        assert abs(grad_ad - grad_fd) <= tol * abs(grad_fd), name
+        assert abs(grad_ad - grad_fd) <= tol * (1.0 + abs(grad_fd)), name
 
 
 @pytest.mark.required

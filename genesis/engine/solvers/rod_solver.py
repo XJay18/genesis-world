@@ -3,7 +3,7 @@ import inspect
 import math
 from collections.abc import Callable, Iterator
 from enum import auto
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, ClassVar, NamedTuple
 
 import numpy as np
 import torch
@@ -259,7 +259,7 @@ class RodVertsState(Data, kind=DataKind.STATE, shape=(ROD_VERTS, ENVS)):
     # of the vertex (see func_edge_pair_shares)
     n_friction_contacts: qd.Tensor = field(int, kind=DataKind.SCRATCH, labels=ROD_CONTACTS)
     # The corrections of the bending constraints of the three hinges of the vertex, of which it is the last, middle and
-    # first vertex, as 'hinges_idx' in RodVertsInfo (see func_gather_bending)
+    # first vertex, as 'hinges_idx' in RodVertsInfo (see func_project_rod_bending)
     dp_bending: qd.Tensor = field(
         (float, 3), shape=(ROD_VERTS, 3, ENVS), kind=DataKind.SCRATCH, grad=True, labels=ROD_BENDING
     )
@@ -314,10 +314,10 @@ class RodHingesState(Data, kind=DataKind.STATE, shape=(ROD_HINGES, ENVS)):
     bending_energy: qd.Tensor = field(float, kind=DataKind.DERIVED)
     twisting_energy: qd.Tensor = field(float, kind=DataKind.DERIVED)
     # The multipliers of the bending constraints of the two sides of the hinge where the projections resolve the
-    # bending (see func_gather_bending), in kg m^2 (an energy times the squared substep): slots 0 and 1 hold them summed
-    # over the projections of the substep, slots 2 and 3 the steps the last projection computed, and slot 4 the steps
-    # of the twist angles of the two edges these steps ask. They share one array because each array costs the field
-    # pass SNodes, of which a scene holds at most 2048
+    # bending (see func_project_rod_bending), in kg m^2 (an energy times the squared substep): slots 0 and 1 hold them
+    # summed over the projections of the substep, slots 2 and 3 the steps the last projection computed, and slot 4 the
+    # steps of the twist angles of the two edges these steps ask. They share one array because each array costs SNodes
+    # in the field pass, whose trees are capped in size
     bending_multipliers: qd.Tensor = field(
         (float, 2), shape=(ROD_HINGES, 5, ENVS), kind=DataKind.SCRATCH, grad=True, labels=ROD_BENDING
     )
@@ -591,7 +591,7 @@ class RodConfig(Config):
     # `use_deterministic_algorithms` (see 'dp_contact_sums' in RodVertsState and kernel_project_rod_contacts)
     is_deterministic: bool
     # Whether some rod would bend unstably by its explicit force at the substep, so that the projections resolve the
-    # bending of all the rods, and the number of colors of the hinges in that projection (see func_gather_bending)
+    # bending of all the rods, and the number of colors of the hinges in that projection (see func_project_rod_bending)
     has_bending_projection: bool
     n_bending_colors: int
 
@@ -788,7 +788,7 @@ def func_stretching_and_bending_correction(
     """Return the correction of the position of a vertex that the last projection computed.
 
     It sums the corrections of the stretching constraints with those of the bending constraints before them where the
-    projections resolve the bending (see func_gather_bending).
+    projections resolve the bending (see func_project_rod_bending).
     """
     dp = rod_state.verts.dp_stretching[i_v, i_b]
     if qd.static(rod_config.has_bending_projection):
@@ -1149,7 +1149,7 @@ def func_gather_stretching(
     proportion to their inverse masses. `inv_mass_scale` multiplies 'w' in the denominator (see
     'first_stretching_inv_mass_scale' in RodInfo). Where the projections resolve some bending, the positions are those
     the corrections of the bending of every color leave, the stretching being projected after it (see
-    func_gather_bending).
+    func_project_rod_bending).
     """
     dp = qd.Vector.zero(gs.qd_float, 3)
     for i_slot in qd.static(range(2)):
@@ -1161,8 +1161,8 @@ def func_gather_stretching(
             inv_mass_s = func_inverse_mass(i_v_s, i_b, rod_state, rod_info)
             inv_mass_e = func_inverse_mass(i_v_e, i_b, rod_state, rod_info)
             inv_mass_sum = inv_mass_scale * (inv_mass_s + inv_mass_e)
-            pos_s = func_bending_position(i_v_s, i_b, rod_config.n_bending_colors, rod_state, rod_info, rod_config)
-            pos_e = func_bending_position(i_v_e, i_b, rod_config.n_bending_colors, rod_state, rod_info, rod_config)
+            pos_s = func_bending_corrected_position(i_v_s, i_b, rod_state, rod_config)
+            pos_e = func_bending_corrected_position(i_v_e, i_b, rod_state, rod_config)
             edge = pos_e - pos_s
             length = edge.norm()
             if inv_mass_sum > rod_info.EPS[None] and length > rod_info.EPS[None]:
@@ -1220,47 +1220,48 @@ def func_bending_color(i_h: int, rod_info: RodInfo) -> int:
 
 
 @qd.func
-def func_bending_position(
-    i_v: int, i_b: int, i_color: qd.template(), rod_state: RodState, rod_info: RodInfo, rod_config: qd.template()
+def func_bending_corrected_position(
+    i_v: int, i_b: int, rod_state: RodState, rod_config: qd.template()
 ) -> qd.types.vector(3):
-    """Return the position of a vertex that the projection of the bending of the hinges of a color starts from.
-
-    It is the position corrected by the bending of the hinges of the colors before `i_color`, or of every hinge for
-    `i_color` the number of colors, from which the stretching starts (see func_gather_bending).
-    """
+    """Return the position of a vertex corrected by the bending of every hinge, from which the stretching starts (see
+    func_project_rod_bending)."""
     pos = rod_state.verts.pos[i_v, i_b]
     if qd.static(rod_config.has_bending_projection):
         # The vertex is the last, middle and first vertex of its three hinges respectively
         for i_slot in qd.static(range(3)):
-            if qd.static(i_color >= rod_config.n_bending_colors):
-                pos = pos + rod_state.verts.dp_bending[i_v, i_slot, i_b]
-            else:
-                i_h = rod_info.verts.hinges_idx[i_v][i_slot]
-                if i_h >= 0:
-                    if func_bending_color(i_h, rod_info) < i_color:
-                        pos = pos + rod_state.verts.dp_bending[i_v, i_slot, i_b]
+            pos = pos + rod_state.verts.dp_bending[i_v, i_slot, i_b]
     return pos
 
 
 @qd.func
-def func_bending_twist_step(
-    i_e: int, i_b: int, i_color: qd.template(), rod_state: RodState, rod_info: RodInfo, rod_config: qd.template()
-) -> float:
-    """Return the change of the twist angle of an edge that the bending of its hinges asked in the last projection.
+def func_bending_position(
+    i_v: int, i_b: int, i_color: int, i_slot_own: qd.template(), rod_state: RodState, rod_info: RodInfo
+) -> qd.types.vector(3):
+    """Return the position of a vertex that the projection of the bending of a hinge of a color starts from.
 
-    It counts the hinges of the colors before `i_color`, or both hinges for `i_color` the number of colors (see
-    func_gather_bending).
+    It is the position corrected by the bending of the hinges of the colors before `i_color`. The vertex takes the slot
+    `i_slot_own` in the hinge being projected, whose color is `i_color` and whose correction it thus leaves out.
     """
+    pos = rod_state.verts.pos[i_v, i_b]
+    # The vertex is the last, middle and first vertex of its three hinges respectively
+    for i_slot in qd.static(range(3)):
+        if qd.static(i_slot != i_slot_own):
+            i_h = rod_info.verts.hinges_idx[i_v][i_slot]
+            if i_h >= 0:
+                if func_bending_color(i_h, rod_info) < i_color:
+                    pos = pos + rod_state.verts.dp_bending[i_v, i_slot, i_b]
+    return pos
+
+
+@qd.func
+def func_bending_twist_step(i_e: int, i_b: int, rod_state: RodState, rod_info: RodInfo) -> float:
+    """Return the change of the twist angle of an edge that the bending of its hinges asked in the last projection."""
     dtheta = gs.qd_float(0.0)
     for i_slot in qd.static(range(2)):
         i_h = rod_info.edges.hinges_idx[i_e][i_slot]
         if i_h >= 0:
-            is_before = True
-            if qd.static(i_color < rod_config.n_bending_colors):
-                is_before = func_bending_color(i_h, rod_info) < i_color
-            if is_before:
-                # The edge is the second and first edge of the two hinges respectively
-                dtheta = dtheta + rod_state.hinges.bending_multipliers[i_h, 4, i_b][1 - i_slot]
+            # The edge is the second and first edge of the two hinges respectively
+            dtheta = dtheta + rod_state.hinges.bending_multipliers[i_h, 4, i_b][1 - i_slot]
     return dtheta
 
 
@@ -1280,12 +1281,10 @@ def func_twist_inertia(i_e: int, i_b: int, rod_state: RodState, rod_info: RodInf
 
 
 @qd.func
-def func_solve_spd(matrix: qd.template(), rhs: qd.template()):
-    """Return the solution of a linear system of symmetric positive definite matrix, by its LDL^T factorization.
-
-    The factorization unrolls into a few products per entry, where the inverse of the matrix expands its cofactors,
-    which compiles much longer with gradients.
-    """
+def func_solve_spd(matrix: qd.types.matrix(4, 4), rhs: qd.types.vector(4)) -> qd.types.vector(4):
+    """Return the solution of a linear system of symmetric positive definite matrix, by its LDL^T factorization."""
+    # The factorization unrolls into a few products per entry, where the inverse of the matrix expands its cofactors,
+    # which compiles much longer with gradients
     n = qd.static(rhs.n)
     lower = qd.Matrix.identity(gs.qd_float, n)
     diag = qd.Vector.zero(gs.qd_float, n)
@@ -1317,18 +1316,17 @@ def func_solve_spd(matrix: qd.template(), rhs: qd.template()):
 
 
 @qd.func
-def func_project_hinge_bending(
-    i_h: int, i_b: int, i_color: qd.template(), rod_state: RodState, rod_info: RodInfo, rod_config: qd.template()
-):
+def func_project_hinge_bending(i_h: int, i_b: int, i_color: int, rod_state: RodState, rod_info: RodInfo):
     """Compute the step of the multipliers of the bending constraints of a hinge, and the corrections it asks of its
-    vertices and edges (see func_gather_bending).
+    vertices and edges (see func_project_rod_bending).
 
-    The hinge starts from the positions and twist angles the hinges of the colors before `i_color`, its own, leave.
+    The hinge, of color `i_color`, starts from the positions and twist angles the hinges of the colors before it leave.
     """
     i_v_s, i_v_m, i_v_e = rod_info.hinges.verts_idx[i_h]
-    pos_m = func_bending_position(i_v_m, i_b, i_color, rod_state, rod_info, rod_config)
-    edge_s = pos_m - func_bending_position(i_v_s, i_b, i_color, rod_state, rod_info, rod_config)
-    edge_e = func_bending_position(i_v_e, i_b, i_color, rod_state, rod_info, rod_config) - pos_m
+    # The first, middle and last vertex of the hinge take it as their third, second and first hinge
+    pos_m = func_bending_position(i_v_m, i_b, i_color, 1, rod_state, rod_info)
+    edge_s = pos_m - func_bending_position(i_v_s, i_b, i_color, 2, rod_state, rod_info)
+    edge_e = func_bending_position(i_v_e, i_b, i_color, 0, rod_state, rod_info) - pos_m
     length_s, length_e = edge_s.norm(), edge_e.norm()
     # The curvature binormal kb = 2 e_s x e_e / D, with D = |e_s| |e_e| + e_s . e_e, and its derivatives with respect
     # to the first edge, -(2 [e_e]x + kb (|e_e| t_s + e_e)^T) / D, and to the second, (2 [e_s]x - kb (|e_s| t_e +
@@ -1353,8 +1351,10 @@ def func_project_hinge_bending(
 
     # The material frames of the two edges at these positions: their frames at the start of the substep, turned by the
     # twist angles the projections reached, and carried onto the tangents by parallel transport. The curvature of each
-    # side is the binormal in the frame of its edge, (kb . d2, -kb . d1), whose rows of derivative with respect to the
-    # binormal are d2 and -d1, the transport adding no first-order term, the binormal being normal to the tangent
+    # side is the binormal in the frame of its edge, (kb . d2, -kb . d1), whose rows of derivative are taken as d2 and
+    # -d1 times the derivative of the binormal. They leave out the turn of the frame the transport adds as the tangent
+    # moves (the change of the reference twist), which vanishes only at the tangent of the start of the substep: the
+    # step is a Gauss-Newton step on that approximate derivative, the constraint itself being evaluated exactly
     rows = qd.Matrix.zero(gs.qd_float, 4, 3)
     curvature = qd.Vector.zero(gs.qd_float, 4)
     constraint = qd.Vector.zero(gs.qd_float, 4)
@@ -1367,9 +1367,13 @@ def func_project_hinge_bending(
         if qd.static(i_side == 1):
             edge = edge_e
             length = length_e
-        theta = rod_state.edges.theta[i_e, i_b] + func_bending_twist_step(
-            i_e, i_b, i_color, rod_state, rod_info, rod_config
-        )
+        # The edge turned by the step of its other hinge where that hinge has a color before this one: the edge is the
+        # first edge of this hinge and the second of the one before it, or the reverse
+        theta = rod_state.edges.theta[i_e, i_b]
+        i_h_other = rod_info.edges.hinges_idx[i_e][i_side]
+        if i_h_other >= 0:
+            if func_bending_color(i_h_other, rod_info) < i_color:
+                theta = theta + rod_state.hinges.bending_multipliers[i_h_other, 4, i_b][1 - i_side]
         d1_ref, d2_ref = rod_state.edges.d1_ref[i_e, i_b], rod_state.edges.d2_ref[i_e, i_b]
         tangent = edge / length
         d1 = func_parallel_transport(
@@ -1435,28 +1439,25 @@ def func_project_hinge_bending(
 
 
 @qd.func
-def func_apply_bending_twist_step(
-    i_e: int, i_b: int, rod_state: RodState, rod_info: RodInfo, rod_config: qd.template()
-):
+def func_apply_bending_twist_step(i_e: int, i_b: int, rod_state: RodState, rod_info: RodInfo):
     """Turn an edge by the change of its twist angle that the bending of its hinges asked in the last projection.
 
     Its twist rate changes with it, so that the edge keeps the move, as the velocities of the vertices do.
     """
-    dtheta = func_bending_twist_step(i_e, i_b, rod_config.n_bending_colors, rod_state, rod_info, rod_config)
+    dtheta = func_bending_twist_step(i_e, i_b, rod_state, rod_info)
     rod_state.edges.theta[i_e, i_b] = rod_state.edges.theta[i_e, i_b] + dtheta
     rod_state.edges.omega[i_e, i_b] = rod_state.edges.omega[i_e, i_b] + dtheta / rod_info.substep_dt[None]
 
 
 @qd.func
-def func_gather_bending(
-    rod_state: RodState, rod_info: RodInfo, rod_config: qd.template(), project_stretching: qd.template()
-):
-    """Compute the corrections of the bending constraints of the hinges, one color of hinges after the other, and
-    the steps of their multipliers.
+def func_project_rod_bending(i_color: qd.template(), rod_state: RodState, rod_info: RodInfo):
+    """Compute the corrections of the bending constraints of the hinges of a color, and the steps of their multipliers.
 
-    Nothing is computed unless `project_stretching` (see func_project_rod_stretching). Each color starts from the
-    positions and twist angles the corrections of the colors before it leave, and the stretching is projected after
-    them all, which keeps the rods at their length when the projections end.
+    The colors run one after the other, a kernel launch each, the color being an argument of the kernel so that the
+    projection of a hinge compiles once, passed by reference as `i_iter` in func_project_rod_contacts. Each color
+    starts from the positions and twist angles the corrections of the colors before it leave, and the stretching is
+    projected after them all (see 'kernel_gather_rod_stretching'), which keeps the rods at their length when the
+    projections end.
 
     Each side of a hinge is a compliant constraint on its curvature in the material frame of its edge, against its
     rest curvature (extended position-based dynamics, XPBD): C = kappa - kappa_rest, of stiffness k = E pi r^4 / (8
@@ -1470,11 +1471,58 @@ def func_gather_bending(
     block Gauss-Seidel step, converging without relaxation, and each hinge writes the corrections of its own
     vertices.
     """
-    for i_color in qd.static(range(rod_config.n_bending_colors)):
-        for i_h, i_b in qd.ndrange(*rod_state.hinges.twist.shape, axes=qd.static(eoa(rod_state.hinges.twist))):
-            if project_stretching:
-                if func_bending_color(i_h, rod_info) == i_color:
-                    func_project_hinge_bending(i_h, i_b, i_color, rod_state, rod_info, rod_config)
+    for i_h, i_b in qd.ndrange(*rod_state.hinges.twist.shape, axes=qd.static(eoa(rod_state.hinges.twist))):
+        if func_bending_color(i_h, rod_info) == i_color:
+            func_project_hinge_bending(i_h, i_b, i_color, rod_state, rod_info)
+
+
+@qd.kernel(fastcache=True)
+def kernel_project_rod_bending(i_color: int, rod_state: RodState, rod_info: RodInfo):
+    """Run the projection of the bending of the hinges of a color (see func_project_rod_bending)."""
+    func_project_rod_bending(i_color, rod_state, rod_info)
+
+
+@qd.kernel(graph=True, fastcache=True)
+def kernel_project_rod_substep_bending(i_color: int, rod_state: RodState, rod_info: RodInfo):
+    """Run the projection of the bending of the hinges of a color, as one graph (see func_project_rod_bending)."""
+    func_project_rod_bending(i_color, rod_state, rod_info)
+
+
+@qd.func
+def func_gather_rod_stretching_corrections(
+    is_first: qd.template(), rod_state: RodState, rod_info: RodInfo, rod_config: qd.template()
+):
+    """Compute the corrections of the stretching constraints from the positions the bending of every hinge leaves,
+    where the projections resolve the bending.
+
+    The first projection of a substep, `is_first`, takes the inverse masses scaled for it (see RodInfo and
+    'kernel_project_rod_stretching'), a variant of the kernel of its own.
+    """
+    for i_v, i_b in qd.ndrange(*rod_state.verts.pos.shape, axes=qd.static(eoa(rod_state.verts.pos))):
+        inv_mass_scale = gs.qd_float(1.0)
+        if qd.static(is_first):
+            inv_mass_scale = rod_info.first_stretching_inv_mass_scale[None]
+        rod_state.verts.dp_stretching[i_v, i_b] = func_gather_stretching(
+            i_v, i_b, inv_mass_scale, rod_state, rod_info, rod_config
+        )
+
+
+@qd.kernel(fastcache=True)
+def kernel_gather_rod_stretching(
+    is_first: qd.template(), rod_state: RodState, rod_info: RodInfo, rod_config: qd.template()
+):
+    """Compute the corrections of the stretching constraints after the bending (see
+    func_gather_rod_stretching_corrections)."""
+    func_gather_rod_stretching_corrections(is_first, rod_state, rod_info, rod_config)
+
+
+@qd.kernel(graph=True, fastcache=True)
+def kernel_gather_rod_substep_stretching(
+    is_first: qd.template(), rod_state: RodState, rod_info: RodInfo, rod_config: qd.template()
+):
+    """Compute the corrections of the stretching constraints after the bending, as one graph (see
+    func_gather_rod_stretching_corrections)."""
+    func_gather_rod_stretching_corrections(is_first, rod_state, rod_info, rod_config)
 
 
 @qd.func
@@ -1482,11 +1530,12 @@ def func_integrate_rod_positions(
     rod_state: RodState, links_state: LinksState, rod_info: RodInfo, rod_config: qd.template()
 ):
     """Integrate the positions and the twist angles of the rods over a substep, the constrained vertices placed at their
-    targets, then compute the first corrections of their constraints.
+    targets, then compute the first corrections of their stretching constraints.
 
-    The corrections of the bending constraints, where the projections resolve some bending (see func_gather_bending),
-    come before those of the stretching constraints, all from multipliers starting at zero, the stretching taking the
-    inverse masses scaled for its first projection (see RodInfo and 'kernel_project_rod_stretching').
+    The corrections start from multipliers at zero, the stretching taking the inverse masses scaled for its first
+    projection (see RodInfo and 'kernel_project_rod_stretching'). Where the projections resolve some bending, the
+    multipliers of the bending start at zero and the corrections of both constraints are left to the kernels of the
+    bending and of the stretching after it (see func_project_rod_bending).
     """
     for i_v, i_b in qd.ndrange(*rod_state.verts.pos.shape, axes=qd.static(eoa(rod_state.verts.pos))):
         rod_state.verts.pos_prev[i_v, i_b] = rod_state.verts.pos[i_v, i_b]
@@ -1517,12 +1566,11 @@ def func_integrate_rod_positions(
             for i_slot in qd.static(range(3)):
                 if rod_info.verts.hinges_idx[i_v][i_slot] < 0:
                     rod_state.verts.dp_bending[i_v, i_slot, i_b] = qd.Vector.zero(gs.qd_float, 3)
-        func_gather_bending(rod_state, rod_info, rod_config, project_stretching=True)
-
-    for i_v, i_b in qd.ndrange(*rod_state.verts.pos.shape, axes=qd.static(eoa(rod_state.verts.pos))):
-        rod_state.verts.dp_stretching[i_v, i_b] = func_gather_stretching(
-            i_v, i_b, rod_info.first_stretching_inv_mass_scale[None], rod_state, rod_info, rod_config
-        )
+    else:
+        for i_v, i_b in qd.ndrange(*rod_state.verts.pos.shape, axes=qd.static(eoa(rod_state.verts.pos))):
+            rod_state.verts.dp_stretching[i_v, i_b] = func_gather_stretching(
+                i_v, i_b, rod_info.first_stretching_inv_mass_scale[None], rod_state, rod_info, rod_config
+            )
 
 
 @qd.kernel(fastcache=True)
@@ -1539,7 +1587,9 @@ def kernel_integrate_rod_positions(
 # every loop at the values it read. The chain of a substep is: 'kernel_integrate_rod_positions', then for each
 # projection the contacts and the stretching of the next one, then the friction of the rod-rod contacts
 # ('kernel_project_rod_friction'), the contacts with the rigid geoms where the rods couple with them
-# ('LegacyCoupler.project_rod_rigid_contacts'), and 'kernel_finalize_rod_positions'.
+# ('LegacyCoupler.project_rod_rigid_contacts'), and 'kernel_finalize_rod_positions'. Where the projections resolve
+# some bending, the integration and each stretching but the last are followed by the bending of each color and the
+# corrections of the stretching after it ('RodSolver._project_bending').
 @qd.func
 def func_project_rod_stretching(
     rod_state: RodState, rod_info: RodInfo, rod_config: qd.template(), project_stretching: qd.template()
@@ -1563,10 +1613,11 @@ def func_project_rod_stretching(
 def func_gather_rod_stretching(
     rod_state: RodState, rod_info: RodInfo, rod_config: qd.template(), project_stretching: qd.template()
 ):
-    """Add the steps of the multipliers of the last projection, then compute the corrections of the constraints.
+    """Add the steps of the multipliers of the last projection, then compute the corrections of the stretching
+    constraints, on request (see func_project_rod_stretching).
 
-    The corrections of the bending constraints, where the projections resolve some bending, come before those of the
-    stretching constraints, which this computes on request (see func_project_rod_stretching and func_gather_bending).
+    Where the projections resolve some bending, the edges also turn by the twist the bending asked, and the corrections
+    are left to the kernels of the bending and of the stretching after it (see func_project_rod_bending).
     """
     for i_e, i_b in qd.ndrange(*rod_state.edges.theta.shape, axes=qd.static(eoa(rod_state.edges.theta))):
         if project_stretching:
@@ -1574,7 +1625,7 @@ def func_gather_rod_stretching(
                 rod_state.edges.stretching_multiplier[i_e, i_b] + rod_state.edges.stretching_multiplier_delta[i_e, i_b]
             )
             if qd.static(rod_config.has_bending_projection):
-                func_apply_bending_twist_step(i_e, i_b, rod_state, rod_info, rod_config)
+                func_apply_bending_twist_step(i_e, i_b, rod_state, rod_info)
     if qd.static(rod_config.has_bending_projection):
         for i_h, i_b in qd.ndrange(*rod_state.hinges.twist.shape, axes=qd.static(eoa(rod_state.hinges.twist))):
             if project_stretching:
@@ -1583,12 +1634,12 @@ def func_gather_rod_stretching(
                         rod_state.hinges.bending_multipliers[i_h, i_side, i_b]
                         + rod_state.hinges.bending_multipliers[i_h, 2 + i_side, i_b]
                     )
-        func_gather_bending(rod_state, rod_info, rod_config, project_stretching)
-    for i_v, i_b in qd.ndrange(*rod_state.verts.pos.shape, axes=qd.static(eoa(rod_state.verts.pos))):
-        if project_stretching:
-            rod_state.verts.dp_stretching[i_v, i_b] = func_gather_stretching(
-                i_v, i_b, inv_mass_scale=1.0, rod_state=rod_state, rod_info=rod_info, rod_config=rod_config
-            )
+    else:
+        for i_v, i_b in qd.ndrange(*rod_state.verts.pos.shape, axes=qd.static(eoa(rod_state.verts.pos))):
+            if project_stretching:
+                rod_state.verts.dp_stretching[i_v, i_b] = func_gather_stretching(
+                    i_v, i_b, inv_mass_scale=1.0, rod_state=rod_state, rod_info=rod_info, rod_config=rod_config
+                )
 
 
 @reversed_with_atomic_sums
@@ -2238,7 +2289,7 @@ def func_finalize_rod_velocities(
         rod_state.edges.d1_ref[i_e, i_b] = rod_state.edges.d1_ref_next[i_e, i_b]
         rod_state.edges.d2_ref[i_e, i_b] = rod_state.edges.d2_ref_next[i_e, i_b]
         if qd.static(rod_config.has_bending_projection):
-            func_apply_bending_twist_step(i_e, i_b, rod_state, rod_info, rod_config)
+            func_apply_bending_twist_step(i_e, i_b, rod_state, rod_info)
 
     for i_h, i_b in qd.ndrange(*rod_state.hinges.twist.shape, axes=qd.static(eoa(rod_state.hinges.twist))):
         for i_side in qd.static(range(2)):
@@ -2472,6 +2523,35 @@ def kernel_set_rod_verts_constraints(
                 rod_state.verts.vel[i_v, i_b] = qd.Vector.zero(gs.qd_float, 3)
 
 
+class RodsModel(NamedTuple):
+    """The topology, the rest geometry, the masses and the initial state of the rods, which the build computes once to
+    decide whether the projections resolve the bending, then fills the rods with (see 'RodSolver._compute_rods_model').
+    """
+
+    rods_n_verts: list[int]
+    rods_n_edges: list[int]
+    materials: list
+    verts_pos: np.ndarray
+    verts_is_fixed: np.ndarray
+    verts_mass: np.ndarray
+    verts_radius: np.ndarray
+    verts_edges_idx: np.ndarray
+    verts_hinges_idx: np.ndarray
+    edges_rod_idx: np.ndarray
+    edges_verts_idx: np.ndarray
+    edges_hinges_idx: np.ndarray
+    edges_rest_length: np.ndarray
+    edges_tangent: np.ndarray
+    edges_d1: np.ndarray
+    edges_twist_inertia: np.ndarray
+    edges_hinges_polar_moment: np.ndarray
+    hinges_verts_idx: np.ndarray
+    hinges_edges_idx: np.ndarray
+    hinges_rest_length: np.ndarray
+    hinges_kappa_rest: np.ndarray
+    hinges_rest_twist: np.ndarray
+
+
 class RodSolver(GravityMixin, TimeBasedMixin, Solver):
     """
     Solver of the rods: discrete elastic rods with stretching, bending and twisting energies.
@@ -2581,6 +2661,10 @@ class RodSolver(GravityMixin, TimeBasedMixin, Solver):
         has_bending_projection, rods_model = False, None
         if self.is_active:
             rods_model = self._compute_rods_model()
+            self._edges_rod_idx = torch.as_tensor(rods_model.edges_rod_idx, dtype=gs.tc_int, device=gs.device)
+            self._hinges_rod_idx = self._edges_rod_idx[
+                torch.as_tensor(rods_model.hinges_edges_idx[:, 0], device=gs.device)
+            ]
             has_bending_projection = self._compute_bending_projection(rods_model)
         self.rod_config = RodConfig(
             has_edge_pairs=self._n_edge_pairs > 0,
@@ -2647,7 +2731,7 @@ class RodSolver(GravityMixin, TimeBasedMixin, Solver):
 
         self._is_built = True
 
-    def _compute_bending_projection(self, rods_model: dict[str, np.ndarray | list]) -> bool:
+    def _compute_bending_projection(self, rods_model: RodsModel) -> bool:
         """Return whether a rod would bend unstably by its explicit force at the substep, the projections then resolving
         the bending of every rod.
 
@@ -2657,27 +2741,24 @@ class RodSolver(GravityMixin, TimeBasedMixin, Solver):
         times that substep, which keeps it below the measured limits, a twisting stiffness lowering them by adding its
         own forces on the vertices.
         """
-        hinges_verts_idx, hinges_edges_idx = rods_model["hinges_verts_idx"], rods_model["hinges_edges_idx"]
-        hinges_edges_length = rods_model["edges_rest_length"][hinges_edges_idx]
-        hinges_radius = rods_model["verts_radius"][hinges_verts_idx[:, 1]]
+        hinges_verts_idx, hinges_edges_idx = rods_model.hinges_verts_idx, rods_model.hinges_edges_idx
+        hinges_edges_length = rods_model.edges_rest_length[hinges_edges_idx]
+        hinges_radius = rods_model.verts_radius[hinges_verts_idx[:, 1]]
         hinges_bending_limit_scale = (
             0.5625
             * hinges_edges_length.min(axis=-1) ** 2
             * hinges_edges_length.mean(axis=-1)
             / (math.pi * hinges_radius**4 * self._substep_dt**2)
         )
-        self._verts_mass = torch.as_tensor(rods_model["verts_mass"], dtype=torch.float64, device=gs.device)
+        self._verts_mass = torch.as_tensor(rods_model.verts_mass, dtype=gs.tc_float, device=gs.device)
         self._hinges_verts_idx = torch.as_tensor(hinges_verts_idx, dtype=gs.tc_int, device=gs.device)
         self._hinges_bending_limit_scale = torch.as_tensor(
-            hinges_bending_limit_scale, dtype=torch.float64, device=gs.device
+            hinges_bending_limit_scale, dtype=gs.tc_float, device=gs.device
         )
-        edges_rod_idx = torch.as_tensor(rods_model["edges_rod_idx"], dtype=gs.tc_int, device=gs.device)
-        self._edges_rod_idx = edges_rod_idx
-        self._hinges_rod_idx = edges_rod_idx[torch.as_tensor(hinges_edges_idx[:, 0], device=gs.device)]
-        verts_is_kinematic = torch.as_tensor(rods_model["verts_is_fixed"], device=gs.device)[:, None]
-        rods_stiffness_max = self._compute_rods_explicit_bending_stiffness(verts_is_kinematic)[:, 0]
+        verts_is_kinematic = torch.as_tensor(rods_model.verts_is_fixed, device=gs.device)
+        rods_stiffness_max = self._compute_rods_explicit_bending_stiffness(verts_is_kinematic[None])[0]
         rods_stiffness = torch.tensor(
-            [material.E for material in rods_model["materials"]], dtype=torch.float64, device=gs.device
+            [material.E for material in rods_model.materials], dtype=gs.tc_float, device=gs.device
         )
         return bool((rods_stiffness > rods_stiffness_max).any())
 
@@ -2686,50 +2767,42 @@ class RodSolver(GravityMixin, TimeBasedMixin, Solver):
         stably at the substep, given which vertices move kinematically.
 
         A hinge whose vertices all move kinematically sets no limit (see '_compute_bending_projection'). The flags of
-        the vertices are of shape (n_verts, n_envs), and the stiffness of shape (n_rods, n_envs).
+        the vertices are of shape (n_envs, n_verts), and the stiffness of shape (n_envs, n_rods).
         """
-        verts_mass = torch.where(verts_is_kinematic, math.inf, self._verts_mass[:, None])
-        hinges_stiffness_max = self._hinges_bending_limit_scale[:, None] * verts_mass[self._hinges_verts_idx].amin(
-            dim=1
-        )
+        verts_mass = torch.where(verts_is_kinematic, math.inf, self._verts_mass)
+        hinges_stiffness_max = self._hinges_bending_limit_scale * verts_mass[:, self._hinges_verts_idx].amin(dim=-1)
         rods_stiffness_max = torch.full(
-            (self.n_rods, verts_is_kinematic.shape[1]), math.inf, dtype=torch.float64, device=gs.device
+            (verts_is_kinematic.shape[0], self.n_rods), math.inf, dtype=gs.tc_float, device=gs.device
         )
-        hinges_rod_idx = self._hinges_rod_idx[:, None].expand_as(hinges_stiffness_max)
-        return rods_stiffness_max.scatter_reduce(0, hinges_rod_idx, hinges_stiffness_max, "amin")
+        hinges_rod_idx = self._hinges_rod_idx.expand_as(hinges_stiffness_max)
+        return rods_stiffness_max.scatter_reduce(1, hinges_rod_idx, hinges_stiffness_max, "amin")
 
     def _check_verts_freed(self, verts_idx: torch.Tensor, envs_idx: torch.Tensor, is_fixed: torch.Tensor | None):
         """Raise an exception where freeing some vertices would leave a rod bending explicitly unstably at the substep.
 
         The projections resolving the bending allow any vertex to be freed (see
         '_compute_rods_explicit_bending_stiffness'). The vertices take the given fixed flags, of the shape of their
-        indices, or lose their constraints for None.
+        indices, or lose their constraints for None. The flags are read as copies, which the proposed ones change
+        without touching the state of the vertices, whose setter runs only once they pass.
         """
         if self.rod_config.has_bending_projection or (is_fixed is not None and is_fixed.all()):
             return
-        verts_is_fixed = qd_to_torch(self.rod_state.verts.is_fixed).to(torch.bool)
-        verts_is_constrained = qd_to_torch(self.rod_state.verts.is_constrained).to(torch.bool)
+        verts_is_fixed = qd_to_torch(self.rod_state.verts.is_fixed, transpose=True, copy=True)
+        verts_is_constrained = qd_to_torch(self.rod_state.verts.is_constrained, transpose=True, copy=True)
         is_valid = verts_idx >= 0
         rows_verts_idx = verts_idx[is_valid]
         rows_envs_idx = envs_idx[:, None].expand_as(verts_idx)[is_valid]
         if is_fixed is None:
-            verts_is_constrained[rows_verts_idx, rows_envs_idx] = False
+            verts_is_constrained[rows_envs_idx, rows_verts_idx] = False
         else:
-            verts_is_fixed[rows_verts_idx, rows_envs_idx] = is_fixed.expand_as(verts_idx)[is_valid]
+            verts_is_fixed[rows_envs_idx, rows_verts_idx] = is_fixed.expand_as(verts_idx)[is_valid]
         rods_stiffness_max = self._compute_rods_explicit_bending_stiffness(verts_is_fixed | verts_is_constrained)
-        rods_stiffness = qd_to_torch(self.rod_state.rods.bending_stiffness).to(torch.float64)
+        rods_stiffness = qd_to_torch(self.rod_state.rods.bending_stiffness, transpose=True)
         if (rods_stiffness > rods_stiffness_max).any():
             gs.raise_exception(
                 "Freeing these vertices makes the explicit bending of the rods unstable at the substep, which the "
                 "scene resolves only if it is built with them free: free them in the morph, or take a shorter substep."
             )
-
-    def _get_verts_is_kinematic(self) -> torch.Tensor:
-        """Return whether each vertex of the rods is fixed or constrained, in each environment, of shape (n_verts,
-        n_envs)."""
-        verts_is_fixed = qd_to_torch(self.rod_state.verts.is_fixed).to(torch.bool)
-        verts_is_constrained = qd_to_torch(self.rod_state.verts.is_constrained).to(torch.bool)
-        return verts_is_fixed | verts_is_constrained
 
     def _compute_edge_pairs(self) -> np.ndarray:
         """Return the pairs of edges that can collide, all of them but those of a rod closer than the adjacent gap."""
@@ -2757,8 +2830,8 @@ class RodSolver(GravityMixin, TimeBasedMixin, Solver):
             n_pairs -= np.sum((entity.n_edges - gaps_forward)[gaps <= self._adjacent_gap])
         return int(n_pairs)
 
-    def _compute_rods_model(self) -> dict[str, np.ndarray | list]:
-        """Return the topology, the rest geometry, the masses and the initial state of the rods, by name.
+    def _compute_rods_model(self) -> RodsModel:
+        """Return the topology, the rest geometry, the masses and the initial state of the rods.
 
         The build decides from them whether the projections resolve the bending (see '_compute_bending_projection'),
         then fills the rods with them (see '_init_rod_data').
@@ -2869,7 +2942,7 @@ class RodSolver(GravityMixin, TimeBasedMixin, Solver):
         hinges_polar_moment = math.pi * verts_radius[hinges_verts_idx[:, 1]] ** 4 / (2.0 * hinges_rest_length)
         edges_hinges_polar_moment = np.where(edges_hinges_idx >= 0, hinges_polar_moment[edges_hinges_idx], 0.0)
 
-        return dict(
+        return RodsModel(
             rods_n_verts=rods_n_verts,
             rods_n_edges=rods_n_edges,
             materials=materials,
@@ -2894,7 +2967,7 @@ class RodSolver(GravityMixin, TimeBasedMixin, Solver):
             hinges_rest_twist=hinges_rest_twist,
         )
 
-    def _init_rod_data(self, edge_pairs_idx: np.ndarray, model: dict[str, np.ndarray | list]):
+    def _init_rod_data(self, edge_pairs_idx: np.ndarray, model: RodsModel):
         """Fill the topology, the rest geometry, the material and the initial state of the rods, from their model (see
         '_compute_rods_model')."""
         (
@@ -2920,33 +2993,7 @@ class RodSolver(GravityMixin, TimeBasedMixin, Solver):
             hinges_rest_length,
             hinges_kappa_rest,
             hinges_rest_twist,
-        ) = (
-            model[name]
-            for name in (
-                "rods_n_verts",
-                "rods_n_edges",
-                "materials",
-                "verts_pos",
-                "verts_is_fixed",
-                "verts_mass",
-                "verts_radius",
-                "verts_edges_idx",
-                "verts_hinges_idx",
-                "edges_rod_idx",
-                "edges_verts_idx",
-                "edges_hinges_idx",
-                "edges_rest_length",
-                "edges_tangent",
-                "edges_d1",
-                "edges_twist_inertia",
-                "edges_hinges_polar_moment",
-                "hinges_verts_idx",
-                "hinges_edges_idx",
-                "hinges_rest_length",
-                "hinges_kappa_rest",
-                "hinges_rest_twist",
-            )
-        )
+        ) = model
         info, state = self.rod_info, self.rod_state
         for array, value, dtype in (
             (info.rods.n_edges, rods_n_edges, gs.tc_int),
@@ -3021,6 +3068,7 @@ class RodSolver(GravityMixin, TimeBasedMixin, Solver):
             kernel_integrate_rod_positions(self.rod_state, links_state, self.rod_info, self.rod_config)
             if self.rod_config.has_broadphase:
                 kernel_update_rod_contact_candidates(self.rod_state, self.rod_info, self.data_manager.errno)
+            self._project_bending(is_first=True)
             # See kernel_project_rod_stretching_atomic
             if self.rod_config.is_deterministic:
                 kernel_stretching = kernel_project_rod_stretching
@@ -3033,12 +3081,14 @@ class RodSolver(GravityMixin, TimeBasedMixin, Solver):
                     )
                 if i_iter < self._n_pbd_iters - 1:
                     kernel_stretching(self.rod_state, self.rod_info, self.rod_config)
+                    self._project_bending(is_first=False)
             if self.rod_config.has_edge_pairs:
                 kernel_project_rod_friction(self.rod_state, self.rod_info, self.rod_config)
         else:
             kernel_integrate_rod_substep(
                 self.rod_state, links_state, self.rod_info, self.rod_config, self.data_manager.errno
             )
+            self._project_bending(is_first=True)
             for i_iter in range(self._n_pbd_iters):
                 kernel_project_rod_iteration(
                     i_iter,
@@ -3048,6 +3098,8 @@ class RodSolver(GravityMixin, TimeBasedMixin, Solver):
                     project_stretching=i_iter < self._n_pbd_iters - 1,
                     errno=self.data_manager.errno,
                 )
+                if i_iter < self._n_pbd_iters - 1:
+                    self._project_bending(is_first=False)
             if self.rod_config.has_edge_pairs:
                 kernel_project_rod_substep_friction(self.rod_state, self.rod_info, self.rod_config)
         if self.rod_config.has_rigid_contacts:
@@ -3060,6 +3112,20 @@ class RodSolver(GravityMixin, TimeBasedMixin, Solver):
         # The state is checked once per step, at its last substep
         if self._sim.cur_substep_global % self._substeps == self._substeps - 1:
             kernel_check_rod_finite(self.rod_state, self.data_manager.errno)
+
+    def _project_bending(self, is_first: bool):
+        """Project the bending of the hinges one color after the other, then compute the corrections of the stretching
+        from the positions they leave, where the projections resolve the bending (see func_project_rod_bending)."""
+        if not self.rod_config.has_bending_projection:
+            return
+        # See 'substep_post_coupling'
+        if self._requires_grad:
+            kernel_bending, kernel_stretching = kernel_project_rod_bending, kernel_gather_rod_stretching
+        else:
+            kernel_bending, kernel_stretching = kernel_project_rod_substep_bending, kernel_gather_rod_substep_stretching
+        for i_color in range(self.rod_config.n_bending_colors):
+            kernel_bending(i_color, self.rod_state, self.rod_info)
+        kernel_stretching(is_first, self.rod_state, self.rod_info, self.rod_config)
 
     # ------------------------------------------------------------------------------------
     # ------------------------------ differentiable simulation ---------------------------
@@ -3200,8 +3266,9 @@ class RodSolver(GravityMixin, TimeBasedMixin, Solver):
         # The scene decides at build whether the projections resolve the bending (see '_compute_bending_projection'),
         # which a rod stiffer than its explicit bending integrates stably would need
         if kind == 1 and not self.rod_config.has_bending_projection:
-            rods_stiffness_max = self._compute_rods_explicit_bending_stiffness(self._get_verts_is_kinematic())
-            if (stiffness > rods_stiffness_max[rods_idx, envs_idx[:, None]]).any():
+            verts_is_kinematic = torch.atleast_2d(self.get_verts_kinematic())
+            rods_stiffness_max = self._compute_rods_explicit_bending_stiffness(verts_is_kinematic)
+            if (stiffness > rods_stiffness_max[envs_idx[:, None], rods_idx]).any():
                 gs.raise_exception(
                     "This bending stiffness makes the explicit bending of the rods unstable at the substep, which the "
                     "scene resolves only if it is built with such a stiffness: give it to the material, or take a "
