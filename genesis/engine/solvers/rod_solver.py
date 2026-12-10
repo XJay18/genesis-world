@@ -2451,6 +2451,12 @@ class RodSolver(GravityMixin, TimeBasedMixin, Solver):
             )
             if entity.morph.rest_state == "straight":
                 kappa_rest[:] = 0.0
+            # The rest shape is the initial shape scaled to the rest length of the rod. The turning angles of the hinges
+            # and the twist they share are those of the initial shape at any scale, so the rest curvatures and twists
+            # follow from it unchanged, while the masses of a linear density follow the rest lengths.
+            rod_edges_rest_length = edges_length
+            if entity.morph.rest_length is not None:
+                rod_edges_rest_length = edges_length * (entity.morph.rest_length / edges_length.sum())
             # The morph fixes every vertex for True, or the vertices of the given indices
             rod_verts_is_fixed = np.full(n_verts, entity.morph.fixed is True)
             if not isinstance(entity.morph.fixed, bool):
@@ -2460,12 +2466,12 @@ class RodSolver(GravityMixin, TimeBasedMixin, Solver):
                 rod_verts_mass = np.full(n_verts, entity.material.segment_mass)
             else:
                 verts_edges = np.stack([edge_end, edge_start], axis=-1)
-                verts_edges_length = np.where(verts_edges >= 0, edges_length[verts_edges], 0.0)
+                verts_edges_length = np.where(verts_edges >= 0, rod_edges_rest_length[verts_edges], 0.0)
                 rod_verts_mass = 0.5 * entity.material.linear_density * verts_edges_length.sum(axis=-1)
             verts_pos.append(pos)
             verts_is_fixed.append(rod_verts_is_fixed)
             verts_mass.append(rod_verts_mass)
-            edges_rest_length.append(edges_length)
+            edges_rest_length.append(rod_edges_rest_length)
             edges_d1.append(d1_rest)
             hinges_kappa_rest.append(kappa_rest)
             hinges_rest_twist.append(holonomy * edges_length[hinges_edges].mean(axis=-1) / edges_length.sum())

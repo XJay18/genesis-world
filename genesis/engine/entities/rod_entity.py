@@ -102,6 +102,11 @@ class RodEntity(Entity):
                 f"Expected fixed vertex indices in [-{self.n_verts}, {self.n_verts}) for a rod of {self.n_verts} "
                 f"vertices, got {morph.fixed}."
             )
+        if morph.rest_length is not None and spec.material.inextensible:
+            gs.raise_exception(
+                "The projections of an inextensible rod would snap each of its edges to its rest length in the first "
+                "substep. Set 'inextensible=False' on its material to give it a 'rest_length'."
+            )
 
     @gs.assert_unbuilt
     def _build(self) -> None:
@@ -506,6 +511,19 @@ class RodEntity(Entity):
     def n_hinges(self):
         """Number of hinges of the rod, the vertices joining two of its edges."""
         return self.n_verts if self._is_loop else self.n_verts - 2
+
+    @property
+    def init_edges_length(self):
+        """The lengths of the edges of the rod in its initial shape, in m, the closing edge of a loop included."""
+        edges = torch.roll(self.init_positions, -1, dims=0)[: self.n_edges] - self.init_positions[: self.n_edges]
+        return torch.linalg.norm(edges, dim=-1)
+
+    @property
+    def rest_length(self):
+        """The length the rod relaxes to, in m: the 'rest_length' of its morph if set, else its initial length."""
+        if self._morph.rest_length is not None:
+            return self._morph.rest_length
+        return self.init_edges_length.sum().item()
 
     @property
     def is_loop(self):
