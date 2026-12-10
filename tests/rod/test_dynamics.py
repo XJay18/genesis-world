@@ -820,7 +820,7 @@ def test_rest_length_pretensions_rod(show_viewer):
         ),
         material=band_material,
     )
-    # A rod without a rest length relaxes to its initial length
+    # A rod without a rest length has its initial length as its rest length
     rod_plain = scene.add_entity(
         morph=gs.morphs.ParameterizedRod(
             n_vertices=5,
