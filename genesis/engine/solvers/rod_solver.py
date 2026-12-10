@@ -716,8 +716,8 @@ def func_edge_pair_shares(
     others smoothly (see func_project_rod_edge_pair). The shares of the vertices of each edge are then scaled to the
     same sum, the smaller of the two edges' sums, so that the two edges take opposite impulses whatever the counts of
     their vertices and the contacts conserve the momentum of the rods. Neither edge moves further than its own shares
-    ask. `n_contacts` holds the counts of the vertices (see func_edge_pair_counting_verts): a vertex counting no contact,
-    as an immovable one, takes its whole share. The friction counts its contacts with weight 1.
+    ask. `n_contacts` holds the counts of the vertices (see func_edge_pair_counting_verts): a vertex counting no
+    contact, as an immovable one, takes its whole share. The friction counts its contacts with weight 1.
     """
     shares = qd.Vector(
         [
