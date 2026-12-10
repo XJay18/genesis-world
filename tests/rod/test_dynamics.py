@@ -763,8 +763,8 @@ def test_rest_length_pretensions_rod(show_viewer):
     # The free loop relaxes to its rest length. The band keeps the tension of its stretch around the cylinder, wrapped
     # where it touches it: its vertices sink by the residual penetration of the contacts at most, and stand off by the
     # clearance of the cylinder that the middles of their edges need at most
-    assert_allclose(band_free.get_total_length(), band_free.rest_length, tol=2e-8)
-    assert_allclose(band_free.get_verts_vel(), 0.0, tol=5e-7)
+    assert_allclose(band_free.get_total_length(), band_free.rest_length, tol=5e-9)
+    assert_allclose(band_free.get_verts_vel(), 0.0, tol=1e-7)
     verts_pos = band_around.get_verts_pos()
     verts_radius = torch.linalg.norm(verts_pos[..., :2] - cylinder.get_pos()[:, None, :2], dim=-1)
     assert (verts_radius > cylinder_radius + radius - 1e-4).all()
