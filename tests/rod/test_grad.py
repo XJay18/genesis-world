@@ -20,6 +20,7 @@ pytestmark = [pytest.mark.precision("64")]
         ("constrained", 1),
         ("damped", 1),
         ("inextensible", 1),
+        ("inextensible_stiff", 1),
         ("contact", 1),
         ("contact_broadphase", 1),
         ("contact_stale", 1),
@@ -55,12 +56,14 @@ def test_initial_state_and_stiffness_grad_matches_fd(case, backend, two_pad_grip
         ),
         show_viewer=show_viewer,
     )
+    # The stiff inextensible rod is past the cap of its stretching force (see 'K' of the rod material)
+    stiffness = 1e8 if case == "inextensible_stiff" else 1e6
     material = gs.materials.Rod.Base(
-        K=1e6,
+        K=stiffness,
         stretching_damping=1e4 if case == "damped" else 0.0,
         E=1e5,
         G=1e4,
-        inextensible=case == "inextensible",
+        inextensible=case in ("inextensible", "inextensible_stiff"),
         segment_mass=0.02,
         segment_radius=0.005,
     )
@@ -175,7 +178,7 @@ def test_initial_state_and_stiffness_grad_matches_fd(case, backend, two_pad_grip
         vel=torch.tensor(0.1 * rng.standard_normal((n_verts, 3)), dtype=gs.tc_float, device=gs.device),
         theta=torch.tensor(0.3 * rng.standard_normal(n_verts - 1), dtype=gs.tc_float, device=gs.device),
         E=torch.tensor(1e5, dtype=gs.tc_float, device=gs.device),
-        K=torch.tensor(1e6, dtype=gs.tc_float, device=gs.device),
+        K=torch.tensor(stiffness, dtype=gs.tc_float, device=gs.device),
         G=torch.tensor(1e4, dtype=gs.tc_float, device=gs.device),
     )
     if case == "damped":
@@ -197,7 +200,7 @@ def test_initial_state_and_stiffness_grad_matches_fd(case, backend, two_pad_grip
         # One end of the rod is held, by constraints to world targets or by fixed vertices, which the reset releases
         if case in ("constrained", "damped"):
             rod.set_vertex_constraints([0, 1], target_poss=rod.init_positions[:2])
-        if case == "inextensible":
+        if case in ("inextensible", "inextensible_stiff"):
             rod.set_verts_fixed(True, [0, 1])
         if case in ("squeeze", "squeeze_boxes"):
             # The pads start 0.1 mm off the rod
@@ -276,7 +279,11 @@ def test_initial_state_and_stiffness_grad_matches_fd(case, backend, two_pad_grip
             loss_minus = rollout(**{**inputs, name: value - eps * direction})
         grad_fd = (loss_plus - loss_minus) / (2.0 * eps)
         grad_ad = (inputs_ad[name].grad * direction).sum()
-        assert abs(grad_ad - grad_fd) <= tol * abs(grad_fd), name
+        if case == "inextensible_stiff" and name == "K":
+            # A stiffness past the cap leaves the rollout unchanged, and its derivative is zero
+            assert_equal(torch.stack([grad_ad, grad_fd]), 0.0)
+        else:
+            assert abs(grad_ad - grad_fd) <= tol * abs(grad_fd), name
 
 
 @pytest.mark.required

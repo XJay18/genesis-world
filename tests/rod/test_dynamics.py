@@ -566,17 +566,33 @@ def test_inextensible_edge_lengths_and_checkpoint(n_pbd_iters, show_viewer):
             segment_radius=0.005,
         ),
     )
+    # A light stiff rod, whose stretching force on the drift of length would be stable only below a substep of
+    # sqrt(m l / (K pi r^2)) = 0.11 ms if its stiffness applied in full
+    rod_stiff = scene.add_entity(
+        morph=gs.morphs.ParameterizedRod(
+            n_vertices=n_verts,
+            interval=interval,
+            pos=(0.0, 0.5, 0.5),
+        ),
+        material=gs.materials.Rod.Base(
+            K=1e6,
+            E=1e5,
+            G=1e4,
+            segment_mass=1e-4,
+            segment_radius=0.005,
+        ),
+    )
     scene.build(n_envs=8)
     rod.set_verts_fixed(True, [0, 1])
+    rod_stiff.set_verts_fixed(True, [0, 1])
 
     length_errors = []
     for _ in range(150):
         scene.step()
-        pos = rod.get_verts_pos()
-        length_errors.append((torch.linalg.norm(pos.diff(dim=1), dim=-1) / interval - 1.0).abs().max())
-    pos = rod.get_verts_pos()
-    # The rod swings down from its fixed end
-    assert (pos[:, -1, 2] < 0.5 - 0.05).all()
+        pos = torch.stack([rod.get_verts_pos(), rod_stiff.get_verts_pos()])
+        length_errors.append((torch.linalg.norm(pos.diff(dim=2), dim=-1) / interval - 1.0).abs().max())
+    # The rods swing down from their fixed ends
+    assert (pos[:, :, -1, 2] < 0.5 - 0.05).all()
     # Each of the k projections of a substep h passes half of the length error of an edge on to its neighbours, which
     # leaves an edge pulling vertices of mass m with a tension T stretched by 2 h^2 T / (k m l) on average with its
     # neighbour, and every other edge by twice that for an even k. Swinging down, the rod pulls its clamp with less
@@ -585,7 +601,7 @@ def test_inextensible_edge_lengths_and_checkpoint(n_pbd_iters, show_viewer):
     # a projection and leaves neighbouring edges stretched alike: 2 h^2 (n_verts - 2) g / ((k - 1/2) l), 4.4e-4 at 9.
     assert max(length_errors) < (1e-3 if n_pbd_iters % 2 == 0 else 5e-4)
     # Every projection is gathered per vertex in a fixed order, so identical environments stay bitwise identical
-    assert_equal(pos, pos[:1].expand_as(pos))
+    assert_equal(pos, pos[:, :1].expand_as(pos))
 
     # A checkpoint of the simulation resumes it exactly
     checkpoint = scene.sim.__getstate__()

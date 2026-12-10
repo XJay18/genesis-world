@@ -957,10 +957,18 @@ def func_compute_rod_forces(rod_state: RodState, rod_info: RodInfo):
         radius = 0.5 * (rod_info.verts.radius[i_v_s] + rod_info.verts.radius[i_v_e])
         stiffness_area = rod_state.rods.stretching_stiffness[i_r, i_b] * math.pi * radius * radius
         strain = length / rest_length - 1.0
-        rod_state.edges.stretching_energy[i_e, i_b] = 0.5 * stiffness_area * strain * strain * rest_length
         stretching_force = qd.Vector.zero(gs.qd_float, 3)
         if rod_info.rods.is_inextensible[i_r]:
+            # The force integrates explicitly, stable while the highest frequency w of the lengths of the edges keeps
+            # w dt < 2. The stiffnesses K pi r^2 / l of the two edges of each vertex bound w (Gershgorin): at most a
+            # quarter of the lighter vertex mass over dt^2 each keeps w dt <= 1, as for the twist inertia (see
+            # func_update_rod_velocities). The projections hold the length whatever the stiffness, so that a stiffer
+            # value would only make the force blow up
+            dt = rod_info.substep_dt[None]
+            mass = qd.min(rod_info.verts.mass[i_v_s], rod_info.verts.mass[i_v_e])
+            stiffness_area = qd.min(stiffness_area, 0.25 * mass * rest_length / (dt * dt))
             stretching_force = stiffness_area * strain * tangent
+        rod_state.edges.stretching_energy[i_e, i_b] = 0.5 * stiffness_area * strain * strain * rest_length
         rod_state.edges.stretching_force[i_e, i_b] = stretching_force
 
     for i_h, i_b in qd.ndrange(*rod_state.hinges.twist.shape, axes=qd.static(eoa(rod_state.hinges.twist))):
