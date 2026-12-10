@@ -207,15 +207,15 @@ class RodVertsState(Data, kind=DataKind.STATE, shape=(ROD_VERTS, ENVS)):
     # for -1. Setting the constraint changes neither its position nor its velocity, which it keeps up to the next
     # substep. Every substep starts by moving it to the target placed by the pose the rigid solver reached for the end
     # of the substep, and the projections and the friction see it move with its link from there. It is placed at its
-    # position at the start of the substep plus its displacement to the target, rounded at the scale of that position.
-    # It thus lands off the target by that rounding when it starts far from it (about 1e-6 m in single precision at
-    # 100 m), and exactly on it when every coordinate of its start lies within a factor of two of that of the target
-    # (Sterbenz), as once it follows its target, for every coordinate moving by less than half its size per substep. The
-    # jump of a vertex attached to a target away from it is a displacement of its first substep, which the rod-rod
-    # friction and the stretching damping see as a move. It moves at the velocity of the link at the target, at rest for
-    # a world-frame target, which only the setter moves, and keeps that velocity once released, unless it is fixed. The
-    # velocity of the link, rather than the move over the substep, keeps the jump out of its velocity. The setters of
-    # the velocity and of the fixed vertices leave it unchanged.
+    # position at the start of the substep plus its displacement to the target, rounded at the scale of the larger of
+    # its start and its target. It thus lands off the target by that rounding when it starts far from it, and exactly on
+    # it when every coordinate of its start lies within a factor of two of that of the target (Sterbenz), as once it
+    # follows its target, for every coordinate moving by less than half its size per substep. The jump of a vertex
+    # attached to a target away from it is a displacement of its first substep, which the rod-rod friction and the
+    # stretching damping see as a move. It moves at the velocity of the link at the target, at rest for a world-frame
+    # target, which only the setter moves, and keeps that velocity once released, unless it is fixed. The velocity of
+    # the link, rather than the move over the substep, keeps the jump out of its velocity. The setters of the velocity
+    # and of the fixed vertices leave it unchanged.
     is_constrained: qd.Tensor = field(bool)
     link_idx: qd.Tensor = field(int)
     target_pos: qd.Tensor = field((float, 3), grad=True)
