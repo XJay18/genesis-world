@@ -114,21 +114,23 @@ def test_morphs_fall_freely_at_rest_shape(precision, height, tol_pos, tol_vel, a
 
 
 @pytest.mark.required
-def test_setting_rod_leaves_other_rods_as_they_are(asset_tmp_path, show_viewer):
-    n_steps = 20
+# The turned copy of a rod differs from it by the rounding of its coordinates, and its velocity by that rounding over a
+# substep of 0.2 ms. In single precision the rods stand at 100 m, where the positions are spaced by about 1e-5 m.
+@pytest.mark.parametrize("precision, height, tol_pos, tol_vel", [("64", 0.5, 2e-16, 5e-13), ("32", 100.0, 2e-8, 5e-4)])
+def test_setting_rod_carries_its_frames_alone(precision, height, tol_pos, tol_vel, asset_tmp_path, show_viewer):
     scene = gs.Scene(
         sim_options=gs.options.SimOptions(
             dt=1e-3,
             substeps=5,
         ),
         viewer_options=gs.options.ViewerOptions(
-            camera_pos=(0.3, -1.0, 0.8),
-            camera_lookat=(0.3, 0.0, 0.5),
+            camera_pos=(0.3, -1.0, height + 0.3),
+            camera_lookat=(0.3, 0.0, height),
         ),
         show_viewer=show_viewer,
     )
-    # A helix and a closed curve out of any plane (see test_morphs_fall_freely_at_rest_shape), whose edges lie along no
-    # axis, so that the transport of their frames to the tangents they belong to is the identity up to the rounding only
+    # A helix and a closed curve out of any plane, whose edges lie along no axis, so that the transport of their frames
+    # to the tangents they belong to is the identity up to the rounding only
     s = np.linspace(0.0, 1.0, 16)
     file = str(asset_tmp_path / "rod_helix.npy")
     np.save(file, np.stack([0.15 * s, 0.02 * np.sin(2 * np.pi * s), 0.02 * np.cos(2 * np.pi * s)], axis=-1))
@@ -139,41 +141,59 @@ def test_setting_rod_leaves_other_rods_as_they_are(asset_tmp_path, show_viewer):
         gs.morphs.ParameterizedRod(
             n_vertices=16,
             interval=0.01,
-            pos=(0.0, 0.0, 0.5),
+            pos=(0.0, 0.0, height),
         ),
         gs.morphs.Rod(
             file=file,
-            pos=(0.3, 0.0, 0.5),
+            pos=(0.3, 0.0, height),
         ),
         gs.morphs.Rod(
             file=loop_file,
-            pos=(0.6, 0.0, 0.5),
+            pos=(0.6, 0.0, height),
             is_loop=True,
         ),
     )
-    rods = [
-        scene.add_entity(
-            morph=morph,
-            material=gs.materials.Rod.Base(
-                E=1e5,
-                G=1e4,
-                segment_radius=0.005,
-            ),
-        )
-        for morph in morphs
-    ]
+    rods = [scene.add_entity(morph=morph, material=gs.materials.Rod.Base()) for morph in morphs]
     scene.build(n_envs=2)
 
-    # The first rod is moved in the first environment only. The frames of the edges of the others set their twist, which
-    # turns their edges and bends them once stepped, so that the environments would part if the setter moved the frames
-    # of the edges it does not set by their rounding.
-    pos = rods[0].get_verts_pos()[:1]
-    pos[..., 2] += 0.05
-    rods[0].set_position(pos, envs_idx=[0])
-    for _ in range(n_steps):
-        scene.step()
-    for rod in rods[1:]:
-        for state in (rod.get_verts_pos(), rod.get_verts_vel(), rod.get_edges_theta()):
+    def get_states(rod):
+        return rod.get_verts_pos(), rod.get_verts_vel(), rod.get_edges_theta()
+
+    # A step from the build, the reference of the other rods. Their frames set their twist and their bending, which a
+    # single step already turns into the velocity of every vertex, so that one step shows a frame moved by its rounding.
+    scene.step()
+    states_ref = [get_states(rod) for rod in rods[1:]]
+    scene.reset()
+
+    # The first rod is wound into a twisted helix about the vertical, keeping its edge lengths, in both environments,
+    # then turned about the vertical in the first one only. Every edge of the helix makes the same angle with the
+    # vertical, so that the frames carried with the tangents differ from the turned ones by the same rotation about
+    # every edge, which keeps the twist of the rod. Round and straight at rest, it then moves as the turned copy of
+    # itself in the second environment. Frames left behind would no longer be normal to their edges.
+    n_verts, interval, angle_step, pitch = rods[0].n_verts, 0.01, 0.3, 0.01
+    helix_radius = math.sqrt(interval**2 - (pitch * angle_step) ** 2) / (2.0 * math.sin(0.5 * angle_step))
+    angles = angle_step * np.arange(n_verts)
+    rods[0].set_position(
+        np.stack([helix_radius * np.cos(angles), helix_radius * np.sin(angles), height + pitch * angles], axis=-1)
+    )
+    rods[0].set_edges_theta(0.5 * np.sin(np.linspace(0.0, 3.0, n_verts - 1)))
+    theta = rods[0].get_edges_theta()
+    rot = torch.tensor(
+        ((math.cos(1.0), -math.sin(1.0), 0.0), (math.sin(1.0), math.cos(1.0), 0.0), (0.0, 0.0, 1.0)),
+        dtype=gs.tc_float,
+        device=gs.device,
+    )
+    rods[0].set_position(rods[0].get_verts_pos()[:1] @ rot.T, envs_idx=[0])
+    assert_equal(rods[0].get_edges_theta(), theta)
+    scene.step()
+    pos, vel = rods[0].get_verts_pos(), rods[0].get_verts_vel()
+    assert_allclose(pos[0], pos[1] @ rot.T, atol=tol_pos)
+    assert_allclose(vel[0], vel[1] @ rot.T, atol=tol_vel)
+    # The other rods are left as they are, down to the frames of their edges, by the setting of both environments as by
+    # that of the first alone
+    for rod, rod_states_ref in zip(rods[1:], states_ref):
+        for state, state_ref in zip(get_states(rod), rod_states_ref):
+            assert_equal(state, state_ref)
             assert_equal(state[0], state[1])
 
 

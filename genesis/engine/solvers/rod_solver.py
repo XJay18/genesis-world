@@ -205,15 +205,17 @@ class RodVertsState(Data, kind=DataKind.STATE, shape=(ROD_VERTS, ENVS)):
     is_fixed: qd.Tensor = field(bool)
     # A constrained vertex follows its target, given in the frame of the rigid link 'link_idx', or in the world frame
     # for -1. Setting the constraint changes neither its position nor its velocity, which it keeps up to the next
-    # substep. From the start of every substep, it stays at the target placed by the pose the rigid solver reached for
-    # the end of the substep, so that the projections and the friction see it move with its link. It is placed there
-    # from its position at the start of the substep plus its displacement to the target, which rounds once more, so that
-    # it sits within the rounding of the target rather than on it. The jump of a vertex attached to a target away from
-    # it is thus a displacement of its first substep, which the rod-rod friction and the stretching damping see as a
-    # move. It moves at the velocity of the link at the target, at rest for a world-frame target, which only the setter
-    # moves, and keeps that velocity once released, unless it is fixed. The velocity of the link, rather than the move
-    # over the substep, keeps the jump out of its velocity. The setters of the velocity and of the fixed vertices leave
-    # it unchanged.
+    # substep. Every substep starts by moving it to the target placed by the pose the rigid solver reached for the end
+    # of the substep, and the projections and the friction see it move with its link from there. It is placed at its
+    # position at the start of the substep plus its displacement to the target, rounded at the scale of that position.
+    # It thus lands off the target by that rounding when it starts far from it (about 1e-6 m in single precision at
+    # 100 m), and exactly on it when every coordinate of its start lies within a factor of two of that of the target
+    # (Sterbenz), as once it follows its target, for every coordinate moving by less than half its size per substep. The
+    # jump of a vertex attached to a target away from it is a displacement of its first substep, which the rod-rod
+    # friction and the stretching damping see as a move. It moves at the velocity of the link at the target, at rest for
+    # a world-frame target, which only the setter moves, and keeps that velocity once released, unless it is fixed. The
+    # velocity of the link, rather than the move over the substep, keeps the jump out of its velocity. The setters of
+    # the velocity and of the fixed vertices leave it unchanged.
     is_constrained: qd.Tensor = field(bool)
     link_idx: qd.Tensor = field(int)
     target_pos: qd.Tensor = field((float, 3), grad=True)
@@ -2026,11 +2028,10 @@ def kernel_transport_rod_frames(
     rod_state: RodState,
     rod_info: RodInfo,
 ):
-    """Carry the reference frames of the edges of the vertices set to their current tangents.
+    """Carry the frames of the edges of the vertices set (see 'kernel_set_rod_verts_vector') to their new tangents.
 
-    The frames are carried from the tangents they belong to, and the other edges keep theirs (see
-    'kernel_set_rod_verts_vector'). `is_vert_set` is an empty mask of the vertices per environment of `envs_idx`, which
-    the kernel fills.
+    The frames are carried from the tangents they belong to, and the other edges keep theirs. `is_vert_set` is an empty
+    mask of the vertices per environment of `envs_idx`, which the kernel fills.
     """
     for i_v_, i_b_ in qd.ndrange(verts_idx.shape[1], envs_idx.shape[0]):
         i_v = verts_idx[i_b_, i_v_]
