@@ -650,6 +650,92 @@ def test_straight_rest_state(show_viewer):
 
 
 @pytest.mark.required
+def test_rest_length_pretensions_rod(show_viewer):
+    dt, substeps, damping = 1e-3, 2, 300.0
+    scene = gs.Scene(
+        sim_options=gs.options.SimOptions(
+            dt=dt,
+            substeps=substeps,
+            gravity=(0.0, 0.0, 0.0),
+        ),
+        # The damping settles the free loop without its overshooting into compression, where it would crumple
+        rod_options=gs.options.RodOptions(
+            damping=damping,
+        ),
+        viewer_options=gs.options.ViewerOptions(
+            camera_pos=(0.1, -0.3, 0.6),
+            camera_lookat=(0.1, 0.0, 0.5),
+        ),
+        show_viewer=show_viewer,
+    )
+    # Soft bands of 25 kPa, 2 mm thick and 50 g/m, in which sound travels at sqrt(K pi r^2 / linear_density) = 2.5 m/s,
+    # half a rest edge per substep at most, so that the cylinder holds them (see 'RodMixin.rest_length')
+    stiffness, radius, linear_density = 2.5e4, 0.002, 0.05
+    n_verts, cylinder_radius, rest_length_around, rest_length_free = 32, 0.015, 0.08, 0.1
+    band_material = gs.materials.Rod.Base(
+        K=stiffness,
+        E=1e4,
+        inextensible=False,
+        linear_density=linear_density,
+        segment_radius=radius,
+    )
+    cylinder = scene.add_entity(
+        morph=gs.morphs.Cylinder(
+            radius=cylinder_radius,
+            height=0.05,
+            pos=(0.0, 0.0, 0.5),
+            fixed=True,
+        ),
+        material=gs.materials.Rigid(
+            coup_friction=0.0,
+        ),
+    )
+    # A band around the fixed cylinder, wrapped at the radius where it touches it, and a free loop, both stretched
+    band_around, band_free = (
+        scene.add_entity(
+            morph=gs.morphs.ParameterizedRod(
+                type="circle",
+                n_vertices=n_verts,
+                radius=loop_radius,
+                axis="x",
+                pos=(x, 0.0, 0.5),
+                rest_length=rest_length,
+            ),
+            material=band_material,
+        )
+        for x, loop_radius, rest_length in (
+            (0.0, cylinder_radius + radius, rest_length_around),
+            (0.2, 0.03, rest_length_free),
+        )
+    )
+    with pytest.raises(gs.GenesisException, match="inextensible"):
+        scene.add_entity(morph=gs.morphs.ParameterizedRod(rest_length=0.1), material=gs.materials.Rod.Base())
+    with pytest.raises(gs.GenesisException):
+        gs.morphs.ParameterizedRod(rest_length=0.0)
+    scene.build(n_envs=2)
+
+    # A band starts stretched by its initial length over its rest length, with the energy of that stretch
+    stiffness_area = stiffness * math.pi * radius**2
+    strain_around = band_around.get_total_length() / rest_length_around - 1.0
+    for rod, rest_length in ((band_around, rest_length_around), (band_free, rest_length_free)):
+        strain = rod.get_total_length() / rest_length - 1.0
+        assert_allclose(rod.get_energy()[..., 0], 0.5 * stiffness_area * strain**2 * rest_length, tol=1e-12)
+    for _ in range(100):
+        scene.step()
+
+    # The free loop relaxes to its rest length. The band keeps the tension of its stretch around the cylinder, wrapped
+    # where it touches it: its vertices sink by the residual penetration of the contacts at most, and stand off by the
+    # clearance of the cylinder that the middles of their edges need at most
+    assert_allclose(band_free.get_total_length(), rest_length_free, tol=1e-7)
+    assert_allclose(band_free.get_verts_vel(), 0.0, tol=5e-6)
+    verts_pos = band_around.get_verts_pos()
+    verts_radius = torch.linalg.norm(verts_pos[..., :2] - cylinder.get_pos()[:, None, :2], dim=-1)
+    assert (verts_radius > cylinder_radius + radius - 1e-4).all()
+    assert (verts_radius < (cylinder_radius + radius) / math.cos(math.pi / n_verts)).all()
+    assert_allclose(band_around.get_total_length() / rest_length_around - 1.0, strain_around, tol=5e-3)
+
+
+@pytest.mark.required
 @pytest.mark.debug(True)
 @pytest.mark.parametrize("backend", [gs.cpu])
 def test_vertex_constraints_reset_with_state(show_viewer):

@@ -1745,6 +1745,16 @@ class RodMixin(Options):
     rest_state : str, optional
         The shape the rod relaxes to: "default" for the initial shape, "straight" for a straight rod with the same edge
         lengths. A loop has no straight rest shape. Defaults to "default".
+    rest_length : float or None, optional
+        The length the rod relaxes to, in meters: its rest shape is the one 'rest_state' gives, scaled to this length,
+        and a linear density weighs the rod at this length. A length shorter than the initial shape starts the rod
+        stretched, pre-tensioned like a rubber band put around a bundle, with the tension that its material's stiffness
+        K sets on its strain. A longer one starts it compressed. It needs an extensible material. The cost is the
+        substep: a stretched rod springs back at the speed of sound in it, sqrt(K / rho), rho being its density, and
+        the rigid geoms it is wrapped around hold it only while this speed times the substep stays below half the rest
+        length of its edges, and its stretched edges stay shorter than the radius of what it wraps. Beyond that, it can
+        slip through thin geoms. Friction on the geoms widens this margin. None keeps the length of the initial shape.
+        Defaults to None.
     fixed : bool or sequence of int, optional
         The vertices of the rod that keep their position, at zero velocity: True for every vertex, or the indices of
         some vertices, a negative index counting from the last vertex (`(0, 1)` clamps the position and the direction
@@ -1752,6 +1762,7 @@ class RodMixin(Options):
     """
 
     rest_state: Literal["default", "straight"] = "default"
+    rest_length: PositiveFloat | None = None
     fixed: StrictBool | IArrayType = False
 
 
@@ -1780,6 +1791,8 @@ class Rod(FileMorph, RodMixin):
         Whether the last vertex connects back to the first one. Defaults to False.
     rest_state : str, optional
         See RodMixin. Defaults to "default".
+    rest_length : float or None, optional
+        See RodMixin. Defaults to None.
     fixed : bool or sequence of int, optional
         See RodMixin. Defaults to False.
     """
@@ -1828,6 +1841,8 @@ class ParameterizedRod(Morph, RodMixin):
         `euler` will be ignored. Defaults to None.
     rest_state : str, optional
         See RodMixin. Defaults to "default".
+    rest_length : float or None, optional
+        See RodMixin. Defaults to None.
     fixed : bool or sequence of int, optional
         See RodMixin. Defaults to False.
     """

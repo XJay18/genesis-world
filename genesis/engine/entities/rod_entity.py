@@ -102,6 +102,11 @@ class RodEntity(Entity):
                 f"Expected fixed vertex indices in [-{self.n_verts}, {self.n_verts}) for a rod of {self.n_verts} "
                 f"vertices, got {morph.fixed}."
             )
+        if morph.rest_length is not None and spec.material.inextensible:
+            gs.raise_exception(
+                "An inextensible rod keeps the length of its initial shape. Set 'inextensible=False' on its material to "
+                "give it a 'rest_length'."
+            )
 
     @gs.assert_unbuilt
     def _build(self) -> None:
