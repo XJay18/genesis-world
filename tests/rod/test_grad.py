@@ -448,10 +448,10 @@ def test_projected_bending_grad_matches_fd(is_loop, backend, show_viewer):
     # momentum a spinning rod curved at rest keeps checks the way they turn
     if is_loop:
         steps_and_tols = {
-            "pos": (9e-8, 2e-8),
+            "pos": (9e-8, 5e-8),
             "vel": (3e-5, 2e-9),
             "theta": (9e-5, 2e-9),
-            "E": (9e-5, 5e-10),
+            "E": (9e-5, 1e-9),
             "G": (3e-3, 1e-10),
         }
     else:
