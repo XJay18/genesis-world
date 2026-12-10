@@ -250,12 +250,11 @@ class RodVertsState(Data, kind=DataKind.STATE, shape=(ROD_VERTS, ENVS)):
     mpm_impulse: qd.Tensor = field((float, 3), kind=DataKind.SCRATCH, grad=True, opt_in=True)
     # The corrections of the rod-rod contacts and of their friction, summed exactly over the contacts of each vertex,
     # slot 3 i_v + k holding component k of vertex i_v, emptied by the kernel adding to them and read into 'dp_contact'
-    # and 'dp_friction' by the next one (see 'RodConfig.is_deterministic')
+    # and 'dp_friction' by the next one (see 'RodConfig.is_deterministic'). The friction's sums, free during the
+    # projections, hold the weights of the contacts of the vertices there, slot 3 i_v for vertex i_v, read into
+    # 'n_contacts' before the contacts share their moves (see func_project_rod_contacts)
     dp_contact_sums: CarryFreeSums = field(kind=DataKind.SCRATCH)
     dp_friction_sums: CarryFreeSums = field(kind=DataKind.SCRATCH)
-    # The weights of the rod-rod contacts of the vertex, summed exactly, slot i_v holding vertex i_v, and read into
-    # 'n_contacts' before the contacts share their moves (see 'RodConfig.is_deterministic')
-    n_contacts_sums: CarryFreeSums = field(kind=DataKind.SCRATCH)
     # The number of rod-rod contacts whose friction moves the vertex at the substep, over which they share their moves
     # of the vertex (see func_edge_pair_shares), each counting 1, exactly in floating point whatever their order
     n_friction_contacts: qd.Tensor = field(float, kind=DataKind.SCRATCH, labels=ROD_CONTACTS)
@@ -516,10 +515,6 @@ class RodData(Data):
                             carry_free_sum_slots=3 * solver.n_verts,
                             carry_free_sum_bins=len(solver._verts_sums_units),
                         ),
-                        n_contacts_sums=dict(
-                            carry_free_sum_slots=solver.n_verts,
-                            carry_free_sum_bins=len(solver._counts_sums_units),
-                        ),
                     ),
                     rigid_contacts=dict(
                         links_contacts_weight_sums=dict(
@@ -555,11 +550,9 @@ class RodData(Data):
                 ROD_BROADPHASE: not solver.has_broadphase,
                 ROD_ALL_PAIRS: solver.has_broadphase or solver.n_edge_pairs == 0,
                 # The exact sums of the contacts, which a scene without deterministic algorithms never reads
-                (
-                    RodData.rod_state.verts.dp_contact_sums,
-                    RodData.rod_state.verts.dp_friction_sums,
-                    RodData.rod_state.verts.n_contacts_sums,
-                ): not (solver.rod_config.is_deterministic and solver.n_edge_pairs > 0),
+                (RodData.rod_state.verts.dp_contact_sums, RodData.rod_state.verts.dp_friction_sums): not (
+                    solver.rod_config.is_deterministic and solver.n_edge_pairs > 0
+                ),
                 RodData.rod_state.rigid_contacts.links_contacts_weight_sums: not solver.rod_config.is_deterministic,
             },
             requires_grad=solver._requires_grad,
@@ -688,7 +681,8 @@ def func_count_edge_pair_contact(
     A vertex counts the contact where it moves, with a nonzero inverse mass and weight in its closest point. A vertex
     of zero weight at a parameter on the interior side of its end counts it too: its weight grows on the side whose
     derivative the closest points take (see func_closest_points_of_edges). With `is_exact`, the weight adds to the
-    carry-free sums of the vertices, read into the counts before any contact computes its correction.
+    carry-free sums of the vertices ('n_contacts_sums', slot 3 i_v for vertex i_v), read into the counts before any
+    contact computes its correction.
     """
     for i_c_v in qd.static(range(4)):
         is_end_held = is_t_held
@@ -697,7 +691,7 @@ def func_count_edge_pair_contact(
         if inv_masses[i_c_v] > 0.0 and (weights[i_c_v] > 0.0 or not is_end_held):
             i_v = verts_idx[i_c_v]
             if qd.static(is_exact):
-                func_carry_free_sum_add(i_v, i_b, weight_count, n_contacts_sums)
+                func_carry_free_sum_add(3 * i_v, i_b, weight_count, n_contacts_sums)
             else:
                 qd.atomic_add(n_contacts[i_v, i_b], weight_count)
 
@@ -1535,7 +1529,8 @@ def func_project_rod_edge_pair(
     projection counted from the first one of the slot in the substep. The slot records the normal of the projection
     where the pair penetrates and adds up the normal impulse the two edges exchange, from which the friction of the
     substep follows (see func_project_rod_friction). With `is_exact`, the corrections add to the exact sums of the
-    vertices ('dp_contact_sums'), and to 'dp_contact' directly otherwise, and so do the counts ('n_contacts_sums').
+    vertices ('dp_contact_sums'), and to 'dp_contact' directly otherwise, and so do the counts (the friction's sums,
+    see 'dp_friction_sums' in RodVertsState).
     """
     # The penetration over the sum of the radii at which a contact counts in full
     COUNT_DEPTH = qd.static(0.01)
@@ -1581,7 +1576,7 @@ def func_project_rod_edge_pair(
                 is_u_held,
                 weight_count,
                 rod_state.verts.n_contacts,
-                rod_state.verts.n_contacts_sums,
+                rod_state.verts.dp_friction_sums,
                 is_exact,
             )
     else:
@@ -1640,7 +1635,7 @@ def func_project_rod_contacts(
         # The sums are emptied before the contacts add to them, whatever a reversal left in them
         if qd.static(IS_EXACT):
             func_clear_verts_sums(i_v, i_b, rod_state.verts.dp_contact_sums)
-            func_carry_free_sum_clear(i_v, i_b, rod_state.verts.n_contacts_sums)
+            func_carry_free_sum_clear(3 * i_v, i_b, rod_state.verts.dp_friction_sums)
         if qd.static(rod_config.has_broadphase):
             move = pos - rod_state.verts.pos_broadphase[i_v, i_b]
             if move.dot(move) > 0.25 * rod_info.contact_margin[None] * rod_info.contact_margin[None]:
@@ -1697,7 +1692,7 @@ def func_project_rod_contacts(
         if qd.static(i_pass == 1 and IS_EXACT):
             for i_v, i_b in qd.ndrange(*rod_state.verts.pos.shape, axes=qd.static(eoa(rod_state.verts.pos))):
                 rod_state.verts.n_contacts[i_v, i_b] = func_carry_free_sum_read(
-                    i_v, i_b, rod_state.verts.n_contacts_sums
+                    3 * i_v, i_b, rod_state.verts.dp_friction_sums
                 )
         for i_c, i_b in qd.ndrange(
             *rod_state.edge_pairs.impulse_normal.shape, axes=qd.static(eoa(rod_state.edge_pairs.impulse_normal))
@@ -1803,7 +1798,7 @@ def func_project_rod_friction(rod_state: RodState, rod_info: RodInfo, rod_config
                                 is_u_held,
                                 1.0,
                                 rod_state.verts.n_friction_contacts,
-                                rod_state.verts.n_contacts_sums,
+                                rod_state.verts.dp_friction_sums,
                                 False,
                             )
                         else:
@@ -2286,16 +2281,14 @@ class RodSolver(GravityMixin, TimeBasedMixin, Solver):
 
         # The units of the carry-free sums (see CarryFreeSums), in m for the corrections of the rod-rod contacts and of
         # their friction, which a vertex takes once per launch from each pair of edges in contact with one of its two
-        # edges, for the weights of the rod-rod contacts of a vertex, in [0, 1], which it takes from the same pairs, and
-        # for the weights of the contacts of the links, in [0, 1], which a link takes from at most
-        # 'ROD_RIGID_CONTACTS_PER_VERT' contacts per vertex. A correction term is at most a few times the penetration
-        # of a contact (a few radii) or the move of a vertex over a substep, far below 2^20, and the lowest units lie at
-        # most at half the spacing of the floating-point positions from 8 mm on, and of the weights from 1 on.
+        # edges, the friction's also holding the weights of the rod-rod contacts of a vertex in the projections, in
+        # [0, 1], from the same pairs, and for the weights of the contacts of the links, in [0, 1], which a link takes
+        # from at most 'ROD_RIGID_CONTACTS_PER_VERT' contacts per vertex. A correction term is at most a few times the
+        # penetration of a contact (a few radii) or the move of a vertex over a substep, far below 2^20, and the lowest
+        # units lie at most at half the spacing of the floating-point positions from 8 mm on, and of the weights from 1
+        # on.
         self._verts_sums_units = carry_free_sum_units(
             n_terms_max=2 * max(self.n_edges - 1, 1), value_max=2.0**20, unit_min=2.0**-60
-        )
-        self._counts_sums_units = carry_free_sum_units(
-            n_terms_max=2 * max(self.n_edges - 1, 1), value_max=2.0, unit_min=2.0**-53
         )
         self._links_sums_units = carry_free_sum_units(
             n_terms_max=max(self.n_verts, 1) * ROD_RIGID_CONTACTS_PER_VERT, value_max=2.0, unit_min=2.0**-53
@@ -2328,7 +2321,6 @@ class RodSolver(GravityMixin, TimeBasedMixin, Solver):
             if self.rod_config.has_edge_pairs:
                 self.rod_state.verts.dp_contact_sums.bins_unit.from_numpy(self._verts_sums_units)
                 self.rod_state.verts.dp_friction_sums.bins_unit.from_numpy(self._verts_sums_units)
-                self.rod_state.verts.n_contacts_sums.bins_unit.from_numpy(self._counts_sums_units)
             if self.rod_config.has_rigid_contacts:
                 self.rod_state.rigid_contacts.links_contacts_weight_sums.bins_unit.from_numpy(self._links_sums_units)
         if self.rod_config.has_rigid_contacts:
