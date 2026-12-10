@@ -663,17 +663,33 @@ def test_inextensible_edge_lengths_and_checkpoint(n_pbd_iters, show_viewer):
             segment_radius=0.005,
         ),
     )
+    # A light stiff rod, whose stretching force on the drift of length would be stable only below a substep of
+    # sqrt(m l / (K pi r^2)) = 0.11 ms if its stiffness applied in full
+    rod_stiff = scene.add_entity(
+        morph=gs.morphs.ParameterizedRod(
+            n_vertices=n_verts,
+            interval=interval,
+            pos=(0.0, 0.5, 0.5),
+        ),
+        material=gs.materials.Rod.Base(
+            K=1e6,
+            E=1e5,
+            G=1e4,
+            segment_mass=1e-4,
+            segment_radius=0.005,
+        ),
+    )
     scene.build(n_envs=8)
     rod.set_verts_fixed(True, [0, 1])
+    rod_stiff.set_verts_fixed(True, [0, 1])
 
     length_errors = []
     for _ in range(150):
         scene.step()
-        pos = rod.get_verts_pos()
-        length_errors.append((torch.linalg.norm(pos.diff(dim=1), dim=-1) / interval - 1.0).abs().max())
-    pos = rod.get_verts_pos()
-    # The rod swings down from its fixed end
-    assert (pos[:, -1, 2] < 0.5 - 0.05).all()
+        pos = torch.stack([rod.get_verts_pos(), rod_stiff.get_verts_pos()])
+        length_errors.append((torch.linalg.norm(pos.diff(dim=2), dim=-1) / interval - 1.0).abs().max())
+    # The rods swing down from their fixed ends
+    assert (pos[:, :, -1, 2] < 0.5 - 0.05).all()
     # Each of the k projections of a substep h passes half of the length error of an edge on to its neighbours, which
     # leaves an edge pulling vertices of mass m with a tension T stretched by 2 h^2 T / (k m l) on average with its
     # neighbour, and every other edge by twice that for an even k. Swinging down, the rod pulls its clamp with less
@@ -682,7 +698,7 @@ def test_inextensible_edge_lengths_and_checkpoint(n_pbd_iters, show_viewer):
     # a projection and leaves neighbouring edges stretched alike: 2 h^2 (n_verts - 2) g / ((k - 1/2) l), 4.4e-4 at 9.
     assert max(length_errors) < (1e-3 if n_pbd_iters % 2 == 0 else 5e-4)
     # Every projection is gathered per vertex in a fixed order, so identical environments stay bitwise identical
-    assert_equal(pos, pos[:1].expand_as(pos))
+    assert_equal(pos, pos[:, :1].expand_as(pos))
 
     # A checkpoint of the simulation resumes it exactly
     checkpoint = scene.sim.__getstate__()
@@ -1102,6 +1118,63 @@ def test_rod_contacts_keep_rods_apart(contact_margin, asset_tmp_path, show_viewe
     # algorithms, so identical environments stay bitwise identical
     states = torch.stack(states)
     assert_equal(states, states[:, :1].expand_as(states))
+
+    # A free rod pressed 1 mm into a fixed bar along its first edge, which reaches a second bar at zero penetration
+    # within 1e-9 m on either side, in two environments, without friction: the second contact enters the shares of the
+    # vertices of the edge by its penetration, so that the rod moves the same whether it touches the bar or not, where a
+    # count of the contacts moving each vertex would halve the share of the first contact as the second one arrives. It
+    # takes a scene of its own: the gravity of the scene above would sink the rod by 0.4 um into the second bar over the
+    # first substep, far past the gap, before any projection
+    radius, penetration, gap = 0.005, 1e-3, 1e-9
+    scene = gs.Scene(
+        sim_options=gs.options.SimOptions(
+            dt=1e-3,
+            substeps=1,
+            gravity=(0.0, 0.0, 0.0),
+        ),
+        rod_options=gs.options.RodOptions(
+            contact_margin=contact_margin,
+        ),
+        viewer_options=gs.options.ViewerOptions(
+            camera_pos=(0.1, -0.3, 0.4),
+            camera_lookat=(0.05, 0.0, 0.3),
+        ),
+        show_viewer=show_viewer,
+    )
+    material = gs.materials.Rod.Base(
+        segment_radius=radius,
+        static_friction=0.0,
+        kinetic_friction=0.0,
+    )
+    bars = [
+        scene.add_entity(
+            morph=gs.morphs.ParameterizedRod(
+                n_vertices=3,
+                interval=0.05,
+                axis="y",
+                pos=(x, -0.05, 0.3),
+                fixed=True,
+            ),
+            material=material,
+        )
+        for x in (0.03, 0.07)
+    ]
+    rod = scene.add_entity(
+        morph=gs.morphs.ParameterizedRod(
+            n_vertices=3,
+            interval=0.1,
+            pos=(0.0, 0.0, 0.3 + 2.0 * radius - penetration),
+        ),
+        material=material,
+    )
+    scene.build(n_envs=2)
+    bar_pos = bars[1].get_verts_pos().clone()
+    bar_pos[..., 2] = 0.3 - penetration + torch.tensor([-gap, gap], dtype=gs.tc_float, device=gs.device)[:, None]
+    bars[1].set_verts_pos(bar_pos)
+    scene.step()
+    rod_pos = rod.get_verts_pos()
+    assert (rod_pos[:, :2, 2] > 0.3 + 2.0 * radius - penetration + 1e-4).all()
+    assert_allclose(rod_pos[1], rod_pos[0], atol=1e-10)
 
 
 @pytest.mark.required
