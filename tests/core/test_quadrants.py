@@ -407,6 +407,47 @@ def test_linear_to_lower_tri(n_dofs):
     np.testing.assert_array_equal(cols, expected_col)
 
 
+@pytest.mark.required
+@pytest.mark.performance_mode(True)
+def test_scene_builds_after_fields_left_in_open_tree(show_viewer, tol):
+    DT = 0.01
+    N_STEPS = 10
+    GRAVITY = 9.81
+
+    # The field backend caps the SNodes of a tree, which holds every field placed since the previous one closed: the
+    # arrays of a build that failed and the fields placed by hand before a scene end up beside the arrays of its solvers.
+    failed_scene = gs.Scene(sim_options=gs.options.SimOptions(requires_grad=True), show_viewer=False)
+    failed_scene.add_entity(
+        morph=gs.morphs.Box(pos=(0.0, 0.0, 0.5), size=(0.1, 0.1, 0.1)), material=gs.materials.SPH.Liquid()
+    )
+    with pytest.raises(gs.GenesisException, match="SPHSolver"):
+        failed_scene.build()
+    qd.Matrix.field(16, 16, dtype=float, shape=(2,))
+
+    scene = gs.Scene(
+        sim_options=gs.options.SimOptions(
+            dt=DT,
+            gravity=(0.0, 0.0, -GRAVITY),
+        ),
+        viewer_options=gs.options.ViewerOptions(
+            camera_pos=(1.5, -1.5, 1.0),
+            camera_lookat=(0.0, 0.0, 0.8),
+        ),
+        show_viewer=show_viewer,
+    )
+    box = scene.add_entity(
+        morph=gs.morphs.Box(
+            pos=(0.0, 0.0, 1.0),
+            size=(0.1, 0.1, 0.1),
+        ),
+    )
+    scene.build(n_envs=2)
+    for _ in range(N_STEPS):
+        scene.step()
+    # Semi-implicit Euler moves a body under a constant acceleration g by -g * dt^2 * n * (n + 1) / 2 after n steps
+    assert_allclose(box.get_pos()[..., 2], 1.0 - GRAVITY * DT**2 * N_STEPS * (N_STEPS + 1) / 2, tol=tol)
+
+
 # The following lines are critical for the test to work
 if __name__ == "__main__":
     globals()[sys.argv[1]](sys.argv[2:])

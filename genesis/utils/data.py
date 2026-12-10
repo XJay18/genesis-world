@@ -557,14 +557,6 @@ class Data:
             level.update(path_values)
         values = values_model.model_validate(values_nested).model_dump()
 
-        # The field backend caps the SNodes of a tree, which holds every field placed since the previous tree closed. A
-        # struct closes the tree before and after placing its arrays, so that each tree holds a single struct and stays
-        # under the cap whatever the other structs place around it, those of a build that failed before it included.
-        # FIXME: quadrants (U4) - the cap is 2048 SNodes per tree, and no call closes a tree but the materialization of
-        # the placed fields, which qd.sync() runs (a stream synchronization per struct at build).
-        is_closing_trees = not gs.use_ndarray
-        if is_closing_trees:
-            qd.sync()
         # The members first, then the arrays in declaration order, under the struct holding each
         structs = {(): self}
         for node in nodes:
@@ -583,8 +575,6 @@ class Data:
                     node_sizes.update(sizes.get(node.path[:depth], {}))
                 value = _allocate(name, node, properties[node.path], node_sizes, values, requires_grad)
             object.__setattr__(holder, node.path[-1], value)
-        if is_closing_trees:
-            qd.sync()
 
         # Quadrants assumes the arrays of a kernel argument distinct, so the structs and arrays bound may share none
         held, pending = set(), [((), self)]

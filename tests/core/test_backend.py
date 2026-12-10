@@ -16,10 +16,7 @@ import pytest
 import quadrants as qd
 
 import genesis as gs
-from genesis.utils.data import ArrayItem, Data, DataKind, Size, V, field
-from genesis.utils.misc import qd_to_torch
-
-from ..utils.assertions import assert_equal
+from genesis.utils.data import ArrayItem, V
 
 RET_SUCCESS = 42
 RET_SKIP = 43
@@ -187,33 +184,6 @@ def test_process_terminates_on_signal():
         print("-" * 100)
         print(proc.stderr)
     assert proc.returncode == -signal.SIGTERM
-
-
-@pytest.mark.required
-@pytest.mark.performance_mode(True)
-def test_structs_total_more_arrays_than_one_field_tree():
-    n_values = Size("n_values")
-
-    # The field backend caps the SNodes of one tree. Each struct fits in a tree, the two together exceed it.
-    class MatricesState(Data, kind=DataKind.STATE, shape=(n_values,)):
-        m0: qd.Tensor = field((float, (12, 12)), grad=True)
-        m1: qd.Tensor = field((float, (12, 12)), grad=True)
-        m2: qd.Tensor = field((float, (12, 12)), grad=True)
-        m3: qd.Tensor = field((float, (12, 12)), grad=True)
-
-    @qd.kernel
-    def kernel_write_corners(value: float, state: MatricesState):
-        for i in range(state.m0.shape[0]):
-            state.m0[i][0, 0] = value + i
-            state.m3[i][11, 11] = value - i
-
-    states = [MatricesState(sizes={"n_values": 3}, requires_grad=True) for _ in range(2)]
-    for value, state in zip((1.0, 2.0), states):
-        kernel_write_corners(value, state)
-    for value, state in zip((1.0, 2.0), states):
-        offsets = torch.arange(3, dtype=gs.tc_float, device=gs.device)
-        assert_equal(qd_to_torch(state.m0)[:, 0, 0], value + offsets)
-        assert_equal(qd_to_torch(state.m3)[:, 11, 11], value - offsets)
 
 
 if __name__ == "__main__":
