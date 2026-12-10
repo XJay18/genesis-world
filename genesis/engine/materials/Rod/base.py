@@ -27,7 +27,9 @@ class Base(Material["RodEntity"]):
         inextensible rod, the stiffness pulls back the drift of length its projections leave, through a force that stays
         stable at any substep: its stiffness K pi r^2 / l is capped at m / (4 dt^2), with l the rest length of the edge,
         m the lighter mass of its two vertices and dt the substep. A stiff light rod at a long substep thus pulls its
-        drift back more slowly than its K asks, and a shorter substep raises the cap. Default is 0.
+        drift back more slowly than its K asks, and a shorter substep raises the cap. Past the cap, the motion does not
+        depend on K, whose gradient is zero, and the stretching energy of the rod (see 'RodEntity.get_energy') takes the
+        capped stiffness, so that it depends on the substep. Default is 0.
     stretching_damping : float, optional
         Stretching damping, the viscosity of an extensible rod in tension, in Pa s: the rod resists the rate of its
         strain with a stress of this value times that rate, on top of the stress K times its strain. It damps the

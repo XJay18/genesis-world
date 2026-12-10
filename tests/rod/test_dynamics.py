@@ -1024,7 +1024,9 @@ def test_rod_contacts_keep_rods_apart(contact_margin, asset_tmp_path, show_viewe
     # A free rod pressed 1 mm into a fixed bar along its first edge, which reaches a second bar at zero penetration
     # within 1e-9 m on either side, in two environments, without friction: the second contact enters the shares of the
     # vertices of the edge by its penetration, so that the rod moves the same whether it touches the bar or not, where a
-    # count of the contacts moving each vertex would halve the share of the first contact as the second one arrives
+    # count of the contacts moving each vertex would halve the share of the first contact as the second one arrives. It
+    # takes a scene of its own: the gravity of the scene above would sink the rod by 0.4 um into the second bar over the
+    # first substep, far past the gap, before any projection
     radius, penetration, gap = 0.005, 1e-3, 1e-9
     scene = gs.Scene(
         sim_options=gs.options.SimOptions(
@@ -1034,6 +1036,10 @@ def test_rod_contacts_keep_rods_apart(contact_margin, asset_tmp_path, show_viewe
         ),
         rod_options=gs.options.RodOptions(
             contact_margin=contact_margin,
+        ),
+        viewer_options=gs.options.ViewerOptions(
+            camera_pos=(0.1, -0.3, 0.4),
+            camera_lookat=(0.05, 0.0, 0.3),
         ),
         show_viewer=show_viewer,
     )
@@ -1070,7 +1076,7 @@ def test_rod_contacts_keep_rods_apart(contact_margin, asset_tmp_path, show_viewe
     scene.step()
     rod_pos = rod.get_verts_pos()
     assert (rod_pos[:, :2, 2] > 0.3 + 2.0 * radius - penetration + 1e-4).all()
-    assert_allclose(rod_pos[1], rod_pos[0], atol=1e-9)
+    assert_allclose(rod_pos[1], rod_pos[0], atol=1e-10)
 
 
 @pytest.mark.required

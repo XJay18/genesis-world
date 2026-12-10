@@ -21,6 +21,7 @@ pytestmark = [pytest.mark.precision("64")]
         ("damped", 1),
         ("inextensible", 1),
         ("inextensible_stiff", 1),
+        ("inextensible_near_cap", 1),
         ("contact", 1),
         ("contact_broadphase", 1),
         ("contact_stale", 1),
@@ -56,14 +57,15 @@ def test_initial_state_and_stiffness_grad_matches_fd(case, backend, two_pad_grip
         ),
         show_viewer=show_viewer,
     )
-    # The stiff inextensible rod is past the cap of its stretching force (see 'K' of the rod material)
-    stiffness = 1e8 if case == "inextensible_stiff" else 1e6
+    # The stiff inextensible rod is past the cap of its stretching force (see 'K' of the rod material), at 1.6e7 here,
+    # and the other one just below it
+    stiffness = {"inextensible_stiff": 1e8, "inextensible_near_cap": 1.5e7}.get(case, 1e6)
     material = gs.materials.Rod.Base(
         K=stiffness,
         stretching_damping=1e4 if case == "damped" else 0.0,
         E=1e5,
         G=1e4,
-        inextensible=case in ("inextensible", "inextensible_stiff"),
+        inextensible=case in ("inextensible", "inextensible_stiff", "inextensible_near_cap"),
         segment_mass=0.02,
         segment_radius=0.005,
     )
@@ -200,7 +202,7 @@ def test_initial_state_and_stiffness_grad_matches_fd(case, backend, two_pad_grip
         # One end of the rod is held, by constraints to world targets or by fixed vertices, which the reset releases
         if case in ("constrained", "damped"):
             rod.set_vertex_constraints([0, 1], target_poss=rod.init_positions[:2])
-        if case in ("inextensible", "inextensible_stiff"):
+        if case in ("inextensible", "inextensible_stiff", "inextensible_near_cap"):
             rod.set_verts_fixed(True, [0, 1])
         if case in ("squeeze", "squeeze_boxes"):
             # The pads start 0.1 mm off the rod
@@ -238,10 +240,13 @@ def test_initial_state_and_stiffness_grad_matches_fd(case, backend, two_pad_grip
     # steps of the positions and the stretching stiffness that the other cases take, so they take ten times smaller
     # ones. The contacts of the rod see the pressed box through its response to the contacts holding it on the ground,
     # which carries no gradient (see 'func_rod_rigid_links_response' in legacy_coupler.py): the velocity takes a bias
-    # that no step removes, which its tolerance bounds.
+    # that no step removes, which its tolerance bounds. The inextensible rods past and just below the cap of their
+    # stretching stiffness are pinned to their own floors: below the cap, the derivative of the stiffness is a hundred
+    # times smaller than at 1e6, the drift its force pulls back shrinking as it stiffens, and sits at a higher floor.
     is_rod_contact = case in ("contact", "contact_broadphase", "contact_stale", "contact_rest")
+    is_near_cap = case in ("inextensible_stiff", "inextensible_near_cap")
     steps_and_tols = {
-        "pos": (1e-8 if is_rod_contact else 1e-7, 5e-5),
+        "pos": (1e-8 if is_rod_contact else 1e-7, 2e-6 if is_near_cap else 5e-5),
         "vel": (
             {
                 "free_box": 3e-7,
@@ -252,17 +257,32 @@ def test_initial_state_and_stiffness_grad_matches_fd(case, backend, two_pad_grip
                 "squeeze": 1.5e-6,
                 "squeeze_boxes": 5e-6,
             }.get(case, 1e-5),
-            {"free_box": 5e-6, "pressed_box": 5e-4, "post": 5e-7, "squeeze": 2e-6, "squeeze_boxes": 2e-7}.get(
-                case, 2e-6
-            ),
+            {
+                "free_box": 5e-6,
+                "pressed_box": 5e-4,
+                "post": 5e-7,
+                "squeeze": 2e-6,
+                "squeeze_boxes": 2e-7,
+                "inextensible_stiff": 5e-7,
+                "inextensible_near_cap": 5e-7,
+            }.get(case, 2e-6),
         ),
         "theta": (3e-5, 2e-8),
         "E": (
             {"free_box": 3e-6, "pressed_box": 3e-6, "box": 1e-5, "plane": 1e-5, "post": 2e-5}.get(case, 1e-4),
-            {"pressed_box": 1e-5, "squeeze": 5e-7, "squeeze_boxes": 5e-7}.get(case, 5e-6),
+            {
+                "pressed_box": 1e-5,
+                "squeeze": 5e-7,
+                "squeeze_boxes": 5e-7,
+                "inextensible_stiff": 2e-6,
+                "inextensible_near_cap": 2e-6,
+            }.get(case, 5e-6),
         ),
-        "K": (1e-3 if case == "inextensible" else 1e-5 if is_rod_contact else 1e-4, 5e-5),
-        "G": (3e-4, 5e-6),
+        "K": (
+            1e-3 if case in ("inextensible", "inextensible_near_cap") else 1e-5 if is_rod_contact else 1e-4,
+            1e-4 if case == "inextensible_near_cap" else 5e-5,
+        ),
+        "G": (3e-4, 2e-6 if is_near_cap else 5e-6),
         "D": (1e-3, 5e-6),
     }
     for name, value in inputs.items():
