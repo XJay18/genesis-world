@@ -252,9 +252,10 @@ class RodMPMContact(Data, kind=DataKind.SCRATCH):
     The contact of the rods with the MPM materials, through samples of the edges of the rods.
 
     Each edge holds its samples at the middles of equal parts of it, at most 'rod_mpm_sample_spacing' grid spacings long
-    at rest (see LegacyCouplerInfo), a sample weighting the two vertices of the edge by its position along it. The
-    samples find where the rods touch the material and gather the patch of material each vertex meets, and the
-    vertices resolve their contacts with their patches (see 'kernel_rod_mpm_gather').
+    at rest, or initially for a rod given a 'rest_length' where its initial edges are longer (see LegacyCouplerInfo), a
+    sample weighting the two vertices of the edge by its position along it. The samples find where the rods touch the
+    material and gather the patch of material each vertex meets, and the vertices resolve their contacts with their
+    patches (see 'kernel_rod_mpm_gather').
 
     The samples add their terms to the vertices and to the grid nodes through atomics, whose order varies across
     threads. With `is_deterministic` (see RodConfig), the twins of the kernels sum them whatever the order: a vertex
@@ -327,7 +328,8 @@ class LegacyCouplerInfo(Data, kind=DataKind.CONSTANT):
     mpm_sph_stencil_size: qd.Tensor = field(int, shape=())
     mpm_pbd_stencil_size: qd.Tensor = field(int, shape=())
     EPS: qd.Tensor = field(float, shape=())
-    # The longest part of an edge of the rods one sample stands for at rest, in grid spacings (see 'RodMPMContact').
+    # The longest part of an edge of the rods one sample stands for at rest (initially for a rod given a 'rest_length',
+    # where its initial edges are longer), in grid spacings (see 'RodMPMContact').
     # The B-spline weights of the samples then overlap enough that a vertex takes the same share of a uniform contact
     # wherever it lies between the grid nodes
     rod_mpm_sample_spacing: qd.Tensor = field(float, shape=())
@@ -683,11 +685,9 @@ class LegacyCoupler(BuildableMixin, BatchedMixin, ErrnoMixin, CheckpointMixin, R
         edges_length = qd_to_numpy(self.rod_solver.rod_info.edges.rest_length, copy=True)
         for entity in self.rod_solver.entities:
             if entity.morph.rest_length is not None:
-                verts_pos = entity.init_positions
-                edges_init = verts_pos.roll(-1, dims=0)[: entity.n_edges] - verts_pos[: entity.n_edges]
                 edges_slice = slice(entity.e_start, entity.e_start + entity.n_edges)
                 edges_length[edges_slice] = np.maximum(
-                    edges_length[edges_slice], tensor_to_array(torch.linalg.norm(edges_init, dim=-1))
+                    edges_length[edges_slice], tensor_to_array(entity.init_edges_length)
                 )
         edges_n_samples = np.maximum(
             np.ceil(edges_length / (rod_mpm_sample_spacing * self.mpm_solver.dx)).astype(gs.np_int), 1

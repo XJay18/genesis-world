@@ -723,6 +723,16 @@ def test_rest_length_pretensions_rod(show_viewer):
         ),
         material=band_material,
     )
+    # A rod without a rest length relaxes to its initial length
+    rod_plain = scene.add_entity(
+        morph=gs.morphs.ParameterizedRod(
+            n_vertices=5,
+            interval=0.02,
+            pos=(0.5, 0.0, 0.5),
+        ),
+        material=band_material,
+    )
+    assert_allclose(rod_plain.rest_length, 0.08, tol=gs.EPS)
     with pytest.raises(gs.GenesisException, match="inextensible"):
         scene.add_entity(morph=gs.morphs.ParameterizedRod(rest_length=0.1), material=gs.materials.Rod.Base())
     with pytest.raises(gs.GenesisException):
@@ -736,7 +746,7 @@ def test_rest_length_pretensions_rod(show_viewer):
     for rod in (band_around, band_free):
         strain = rod.get_total_length() / rod.rest_length - 1.0
         energy = rod.get_energy()
-        assert_allclose(energy[..., 0], 0.5 * stiffness_area * strain**2 * rod.rest_length, rtol=5e-15)
+        assert_allclose(energy[..., 0], 0.5 * stiffness_area * strain**2 * rod.rest_length, rtol=2e-15)
         assert_allclose(energy[..., 1:], 0.0, atol=gs.EPS)
     # The straight rest shape bends each hinge by its turning angle phi, at the rest length l of the hinge:
     # B |kb|^2 / (2 l) with |kb| = 2 tan(phi / 2) and B = E pi r^4 / 4
@@ -746,8 +756,8 @@ def test_rest_length_pretensions_rod(show_viewer):
     hinge_rest_length = rod_straight.rest_length / rod_straight.n_edges
     bending_modulus = bending_stiffness * math.pi * radius**4 / 4.0
     bending_energy = (2.0 * bending_modulus / hinge_rest_length * (1.0 - cos_turning) / (1.0 + cos_turning)).sum(dim=-1)
-    assert_allclose(rod_straight.get_energy()[..., 1], bending_energy, rtol=1e-15)
-    for _ in range(110):
+    assert_allclose(rod_straight.get_energy()[..., 1], bending_energy, rtol=5e-16)
+    for _ in range(118):
         scene.step()
 
     # The free loop relaxes to its rest length. The band keeps the tension of its stretch around the cylinder, wrapped

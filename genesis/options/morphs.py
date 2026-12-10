@@ -1755,9 +1755,10 @@ class RodMixin(Options):
         edges need a shorter substep. A stretched rod springs back at the speed of sound in it, c = sqrt(K pi r^2 /
         linear density), r being its radius. A frictionless rigid geom it is wrapped around reliably holds it while c
         times the substep stays below half the rest length of its edges. A friction of 0.9 holds it up to about 1.5
-        rest edges per substep, and up to about 4 at strains below 1. Its stretched edges cut no deeper than r into
-        what they wrap while they stay shorter than sqrt(8 R r), R being the radius they wrap at. Beyond these
-        bounds, the rod can slip through thin geoms. None keeps the length of the initial shape. Defaults to None.
+        rest edges per substep, and up to about 4 at strains below 1. Its edges cut no deeper than r into what they
+        wrap while the longest of them, at any time and as first placed, stays shorter than sqrt(8 R r), R being the
+        radius they wrap at. Beyond these bounds, the rod can slip through thin geoms. None keeps the length of the
+        initial shape. Defaults to None.
     fixed : bool or sequence of int, optional
         The vertices of the rod that keep their position, at zero velocity: True for every vertex, or the indices of
         some vertices, a negative index counting from the last vertex (`(0, 1)` clamps the position and the direction

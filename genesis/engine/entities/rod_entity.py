@@ -513,12 +513,17 @@ class RodEntity(Entity):
         return self.n_verts if self._is_loop else self.n_verts - 2
 
     @property
+    def init_edges_length(self):
+        """The lengths of the edges of the rod in its initial shape, in m, the closing edge of a loop included."""
+        edges = torch.roll(self.init_positions, -1, dims=0)[: self.n_edges] - self.init_positions[: self.n_edges]
+        return torch.linalg.norm(edges, dim=-1)
+
+    @property
     def rest_length(self):
-        """The length the rod relaxes to, in m: the 'rest_length' of its morph if set, else that of its initial shape."""
+        """The length the rod relaxes to, in m: the 'rest_length' of its morph if set, else its initial length."""
         if self._morph.rest_length is not None:
             return self._morph.rest_length
-        edges = torch.roll(self.init_positions, -1, dims=0)[: self.n_edges] - self.init_positions[: self.n_edges]
-        return torch.linalg.norm(edges, dim=-1).sum().item()
+        return self.init_edges_length.sum().item()
 
     @property
     def is_loop(self):
