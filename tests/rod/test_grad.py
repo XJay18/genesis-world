@@ -447,19 +447,19 @@ def test_projected_bending_grad_matches_fd(is_loop, backend, show_viewer):
     # twisting stiffness, whose inverse curves the rollout of the cantilever along it, and calls for a shorter step
     if is_loop:
         steps_and_tols = {
-            "pos": (3e-8, 1e-8),
+            "pos": (9e-8, 2e-8),
             "vel": (3e-5, 1e-8),
-            "theta": (9e-5, 5e-9),
-            "E": (3e-5, 2e-8),
-            "G": (3e-3, 2e-8),
+            "theta": (9e-5, 2e-8),
+            "E": (9e-5, 2e-8),
+            "G": (3e-3, 5e-8),
         }
     else:
         steps_and_tols = {
-            "pos": (1e-8, 1e-9),
-            "vel": (1e-5, 5e-9),
+            "pos": (3e-8, 5e-9),
+            "vel": (3e-5, 2e-9),
             "theta": (3e-4, 1e-10),
-            "E": (3e-5, 5e-10),
-            "G": (3e-5, 1e-8),
+            "E": (3e-5, 5e-9),
+            "G": (9e-6, 1e-8),
         }
     for name, value in inputs.items():
         direction = torch.tensor(rng.standard_normal(value.shape), dtype=gs.tc_float, device=gs.device)

@@ -1280,6 +1280,43 @@ def func_twist_inertia(i_e: int, i_b: int, rod_state: RodState, rod_info: RodInf
 
 
 @qd.func
+def func_solve_spd(matrix: qd.template(), rhs: qd.template()):
+    """Return the solution of a linear system of symmetric positive definite matrix, by its LDL^T factorization.
+
+    The factorization unrolls into a few products per entry, where the inverse of the matrix expands its cofactors,
+    which compiles much longer with gradients.
+    """
+    n = qd.static(rhs.n)
+    lower = qd.Matrix.identity(gs.qd_float, n)
+    diag = qd.Vector.zero(gs.qd_float, n)
+    for i_j in qd.static(range(n)):
+        value = matrix[i_j, i_j]
+        for i_k in qd.static(range(i_j)):
+            value = value - lower[i_j, i_k] * lower[i_j, i_k] * diag[i_k]
+        diag[i_j] = value
+        for i_i in qd.static(range(i_j + 1, n)):
+            value = matrix[i_i, i_j]
+            for i_k in qd.static(range(i_j)):
+                value = value - lower[i_i, i_k] * lower[i_j, i_k] * diag[i_k]
+            lower[i_i, i_j] = value / diag[i_j]
+    solution = qd.Vector.zero(gs.qd_float, n)
+    for i_i in qd.static(range(n)):
+        value = rhs[i_i]
+        for i_k in qd.static(range(i_i)):
+            value = value - lower[i_i, i_k] * solution[i_k]
+        solution[i_i] = value
+    for i_i in qd.static(range(n)):
+        solution[i_i] = solution[i_i] / diag[i_i]
+    for i_r in qd.static(range(n)):
+        i_i = qd.static(n - 1 - i_r)
+        value = solution[i_i]
+        for i_k in qd.static(range(i_i + 1, n)):
+            value = value - lower[i_k, i_i] * solution[i_k]
+        solution[i_i] = value
+    return solution
+
+
+@qd.func
 def func_project_hinge_bending(
     i_h: int, i_b: int, i_color: qd.template(), rod_state: RodState, rod_info: RodInfo, rod_config: qd.template()
 ):
@@ -1378,7 +1415,7 @@ def func_project_hinge_bending(
         dt=gs.qd_float,
     )
     system = stiffness_dt_sq * schur + qd.Matrix.identity(gs.qd_float, 4)
-    step = -(system.inverse() @ (stiffness_dt_sq * constraint + multipliers))
+    step = -func_solve_spd(system, stiffness_dt_sq * constraint + multipliers)
     rod_state.hinges.bending_multipliers[i_h, 2, i_b] = qd.Vector([step[0], step[1]], dt=gs.qd_float)
     rod_state.hinges.bending_multipliers[i_h, 3, i_b] = qd.Vector([step[2], step[3]], dt=gs.qd_float)
     rod_state.hinges.bending_multipliers[i_h, 4, i_b] = qd.Vector(
