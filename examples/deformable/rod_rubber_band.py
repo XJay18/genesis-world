@@ -56,17 +56,18 @@ def main():
         )
         for i_p, angle in enumerate(math.pi / 2.0 + 2.0 * math.pi / 3.0 * i for i in range(3))
     ]
-    # A rubber band of 0.9 mm and 2.8 g/m, 2.5 cm long at rest, put around the bundle stretched to twice that length.
-    # It starts as a circle around the bundle and pulls itself tight onto it.
-    band_radius = 0.0009
+    # A rubber band of 0.9 mm radius and 2.8 g/m, 2.5 cm long at rest, put around the bundle stretched to twice that
+    # length. It starts as a circle around the bundle and pulls itself tight onto it. Its rest edges are long enough for
+    # its bending stiffness at this substep (see 'RodMixin.rest_length').
+    band_radius, band_rest_length = 0.0009, 0.025
     band = scene.add_entity(
         morph=gs.morphs.ParameterizedRod(
             type="circle",
-            n_vertices=16,
+            n_vertices=12,
             radius=2.0 * pencil_radius / math.sqrt(3.0) + pencil_radius + band_radius + 0.0005,
             axis="y",
             pos=bundle_center,
-            rest_length=0.025,
+            rest_length=band_rest_length,
         ),
         material=gs.materials.Rod.Base(
             K=7.8e5,
@@ -91,7 +92,7 @@ def main():
     pencils_rise = ", ".join(
         f"{1e3 * (tensor_to_array(p.get_pos())[2] - z):.1f} mm" for z, p in zip(pencils_z_init, pencils)
     )
-    strain = tensor_to_array(band.get_total_length()) / 0.025 - 1.0
+    strain = tensor_to_array(band.get_total_length()) / band_rest_length - 1.0
     print(f"band strain: {strain:.3f}, rise of the pencils: {pencils_rise}")
 
 

@@ -678,9 +678,19 @@ class LegacyCoupler(BuildableMixin, BatchedMixin, ErrnoMixin, CheckpointMixin, R
         if not self.legacy_coupler_config.has_rod_mpm:
             self.rod_mpm_contact = RodMPMContact(unused=True)
             return
-        edges_rest_length = qd_to_numpy(self.rod_solver.rod_info.edges.rest_length)
+        # A rod pre-tensioned by a rest length starts with edges longer than their rest length, sampled at their initial
+        # length so that its samples start within the spacing
+        edges_length = qd_to_numpy(self.rod_solver.rod_info.edges.rest_length, copy=True)
+        for entity in self.rod_solver.entities:
+            if entity.morph.rest_length is not None:
+                verts_pos = entity.init_positions
+                edges_init = verts_pos.roll(-1, dims=0)[: entity.n_edges] - verts_pos[: entity.n_edges]
+                edges_slice = slice(entity.e_start, entity.e_start + entity.n_edges)
+                edges_length[edges_slice] = np.maximum(
+                    edges_length[edges_slice], tensor_to_array(torch.linalg.norm(edges_init, dim=-1))
+                )
         edges_n_samples = np.maximum(
-            np.ceil(edges_rest_length / (rod_mpm_sample_spacing * self.mpm_solver.dx)).astype(gs.np_int), 1
+            np.ceil(edges_length / (rod_mpm_sample_spacing * self.mpm_solver.dx)).astype(gs.np_int), 1
         )
         samples_edge_idx = np.repeat(np.arange(len(edges_n_samples), dtype=gs.np_int), edges_n_samples)
         edges_samples_start = np.concatenate([[0], np.cumsum(edges_n_samples)])

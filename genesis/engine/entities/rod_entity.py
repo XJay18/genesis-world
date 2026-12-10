@@ -104,8 +104,8 @@ class RodEntity(Entity):
             )
         if morph.rest_length is not None and spec.material.inextensible:
             gs.raise_exception(
-                "An inextensible rod keeps the length of its initial shape. Set 'inextensible=False' on its material to "
-                "give it a 'rest_length'."
+                "The projections of an inextensible rod would snap each of its edges to its rest length in the first "
+                "substep. Set 'inextensible=False' on its material to give it a 'rest_length'."
             )
 
     @gs.assert_unbuilt
@@ -511,6 +511,14 @@ class RodEntity(Entity):
     def n_hinges(self):
         """Number of hinges of the rod, the vertices joining two of its edges."""
         return self.n_verts if self._is_loop else self.n_verts - 2
+
+    @property
+    def rest_length(self):
+        """The length the rod relaxes to, in m: the 'rest_length' of its morph if set, else that of its initial shape."""
+        if self._morph.rest_length is not None:
+            return self._morph.rest_length
+        edges = torch.roll(self.init_positions, -1, dims=0)[: self.n_edges] - self.init_positions[: self.n_edges]
+        return torch.linalg.norm(edges, dim=-1).sum().item()
 
     @property
     def is_loop(self):
