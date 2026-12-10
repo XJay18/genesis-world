@@ -6,6 +6,8 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 
+import quadrants as qd
+
 import genesis as gs
 from genesis.engine.solvers.base_solver import BackwardErrorCode
 from genesis.grad.bridge import LaunchRecorder, Operation, RolloutGraph
@@ -204,6 +206,11 @@ class Simulator(BatchedMixin, BuildableMixin, RBC):
     @gs.assert_unbuilt
     def build(self, n_envs: int) -> None:
         super().build(n_envs)
+        # The field backend places every field in the open SNode tree, which closes when a new kernel compiles or at a
+        # sync. A build that failed leaves its arrays in that tree, so this build closes it before placing its own.
+        # FIXME: quadrants (cap of 2048 SNodes per tree, not filed yet) - one sync and at most one more tree per build.
+        if not gs.use_ndarray:
+            qd.sync()
         # On CPU every loop is serialized, parallelization only paying off for n_envs >= number of threads, so it is
         # left to the user to enforce it through the environment variable 'GS_PARA_LEVEL'. On GPU, every loop of a
         # batched scene is parallelized, and only the loops large enough to pay off otherwise.
