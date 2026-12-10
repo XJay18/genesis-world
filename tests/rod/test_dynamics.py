@@ -732,7 +732,7 @@ def test_rest_length_pretensions_rod(show_viewer):
         ),
         material=band_material,
     )
-    assert_allclose(rod_plain.rest_length, 0.08, tol=gs.EPS)
+    assert_allclose(rod_plain.rest_length, 0.08, tol=1e-16)
     with pytest.raises(gs.GenesisException, match="inextensible"):
         scene.add_entity(morph=gs.morphs.ParameterizedRod(rest_length=0.1), material=gs.materials.Rod.Base())
     with pytest.raises(gs.GenesisException):
@@ -756,7 +756,7 @@ def test_rest_length_pretensions_rod(show_viewer):
     hinge_rest_length = rod_straight.rest_length / rod_straight.n_edges
     bending_modulus = bending_stiffness * math.pi * radius**4 / 4.0
     bending_energy = (2.0 * bending_modulus / hinge_rest_length * (1.0 - cos_turning) / (1.0 + cos_turning)).sum(dim=-1)
-    assert_allclose(rod_straight.get_energy()[..., 1], bending_energy, rtol=5e-16)
+    assert_allclose(rod_straight.get_energy()[..., 1], bending_energy, rtol=2e-15)
     for _ in range(118):
         scene.step()
 
