@@ -1021,6 +1021,57 @@ def test_rod_contacts_keep_rods_apart(contact_margin, asset_tmp_path, show_viewe
     states = torch.stack(states)
     assert_equal(states, states[:, :1].expand_as(states))
 
+    # A free rod pressed 1 mm into a fixed bar along its first edge, which reaches a second bar at zero penetration
+    # within 1e-9 m on either side, in two environments, without friction: the second contact enters the shares of the
+    # vertices of the edge by its penetration, so that the rod moves the same whether it touches the bar or not, where a
+    # count of the contacts moving each vertex would halve the share of the first contact as the second one arrives
+    radius, penetration, gap = 0.005, 1e-3, 1e-9
+    scene = gs.Scene(
+        sim_options=gs.options.SimOptions(
+            dt=1e-3,
+            substeps=1,
+            gravity=(0.0, 0.0, 0.0),
+        ),
+        rod_options=gs.options.RodOptions(
+            contact_margin=contact_margin,
+        ),
+        show_viewer=show_viewer,
+    )
+    material = gs.materials.Rod.Base(
+        segment_radius=radius,
+        static_friction=0.0,
+        kinetic_friction=0.0,
+    )
+    bars = [
+        scene.add_entity(
+            morph=gs.morphs.ParameterizedRod(
+                n_vertices=3,
+                interval=0.05,
+                axis="y",
+                pos=(x, -0.05, 0.3),
+                fixed=True,
+            ),
+            material=material,
+        )
+        for x in (0.03, 0.07)
+    ]
+    rod = scene.add_entity(
+        morph=gs.morphs.ParameterizedRod(
+            n_vertices=3,
+            interval=0.1,
+            pos=(0.0, 0.0, 0.3 + 2.0 * radius - penetration),
+        ),
+        material=material,
+    )
+    scene.build(n_envs=2)
+    bar_pos = bars[1].get_verts_pos().clone()
+    bar_pos[..., 2] = 0.3 - penetration + torch.tensor([-gap, gap], dtype=gs.tc_float, device=gs.device)[:, None]
+    bars[1].set_verts_pos(bar_pos)
+    scene.step()
+    rod_pos = rod.get_verts_pos()
+    assert (rod_pos[:, :2, 2] > 0.3 + 2.0 * radius - penetration + 1e-4).all()
+    assert_allclose(rod_pos[1], rod_pos[0], atol=1e-9)
+
 
 @pytest.mark.required
 @pytest.mark.parametrize("is_stale", [False, True])
