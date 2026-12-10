@@ -38,17 +38,24 @@ class Base(Material["RodEntity"]):
         Bending stiffness, the Young's modulus of the rod in bending, in Pa. Zero disables bending. A force integrated
         explicitly bends the rod while E < m l^3 / (pi r^4 dt^2) about, with m the mass of a vertex, l the length of its
         edges, r the radius of the rod and dt the substep. Where a rod of the scene is stiffer than 0.56 times that
-        value, three quarters of the substep it allows, the projections of each substep resolve the bending of all the
-        rods instead, as a compliant constraint before the stretching, which stays stable at any substep. The rods then
-        settle at their bend, but a few projections leave them softer than their material and stretch an inextensible
-        rod, the more so the longer the substep: more projections or a shorter substep bring them closer (see
-        'n_pbd_iters'). The scene chooses at build from the stiffness of its materials, so that setting a stiffer one
-        afterwards beyond what the explicit bending allows raises an error. At a given linear density, halving the
-        edges takes a substep four times shorter to keep the bending explicit. Default is 1e6.
+        value, three quarters of the substep it allows, the projections of each substep resolve the bending of every rod
+        of the scene instead, as a compliant constraint before the stretching that turns the edges with the rods. Their
+        bending is then stable at any substep, their twisting keeping its own limit (see 'G'). The rods settle at their
+        bend, but a few projections leave them softer than their material and stretch an inextensible rod, the more so
+        the longer the substep: more projections or a shorter substep bring them closer (see 'n_pbd_iters'). The
+        projections also damp the bending motion, which rings less than at a short substep, and a scene projecting the
+        bending compiles longer and steps slower. The scene chooses at build from the stiffness of its materials and the
+        vertices its morphs fix, so that a stiffer material, or a vertex freed, that the explicit bending would not
+        integrate stably afterwards raises an error. At a given linear density, halving the edges takes a substep four
+        times shorter to keep the bending explicit. Default is 1e6.
     G : float, optional
         Twisting stiffness, the shear modulus of the rod, in Pa, about the twist the rod is built with: an open rod is
         at rest untwisted, a loop at the twist its shape imposes on it, so that every rod starts at rest. Zero disables
-        twisting. Default is 1e6.
+        twisting. The twisting is integrated explicitly at any substep: its forces on the vertices stay stable while G
+        |tw| < 2 m l^3 / (pi r^4 dt^2) about, with |tw| the twist of a hinge away from its rest twist in radians, m the
+        mass of a vertex, l the length of its edges, r the radius of the rod and dt the substep, so that a twisted rod
+        of stiff twist takes a short substep, whether or not the projections resolve its bending (see 'E'). Default is
+        1e6.
     plastic_yield : float, optional
         Curvature beyond which bending deforms the rest shape permanently, in 1/m: the bend of the rod away from its
         rest shape, measured at each vertex as the length 2 tan(phi / 2) of the curvature binormal, phi being the
@@ -102,7 +109,8 @@ class Base(Material["RodEntity"]):
         keeps it physical. The raise counts the twisting stiffness alone: the bending adds a twist stiffness only
         through a rest curvature, which stays stable while kb * kappa_rest < 8 m l / (pi E r^2 dt^2) at every vertex,
         with kb the length of the curvature binormal (2 tan(phi / 2) for a turning angle phi), kappa_rest the length of
-        the rest curvature, m the mass of the edge, l its length and dt the substep. Default is None.
+        the rest curvature, m the mass of the edge, l its length and dt the substep, or at any substep where the
+        projections resolve the bending (see 'E'), which turn the edges at the same inertia. Default is None.
     """
 
     structure: ClassVar[STRUCTURE] = STRUCTURE.DEFORMABLE

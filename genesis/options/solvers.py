@@ -1135,13 +1135,15 @@ class RodOptions(GravityMixin, TimeBasedMixin):
         for its radius. A larger value lets a rod fold onto itself over more edges before it collides with itself.
         Defaults to 2.
     n_pbd_iters : int, optional
-        Number of projections of the stretching and rod-rod contact constraints per substep, and of the bending of the
-        rods too stiff for the substep to bend explicitly (see 'E' in the rod material). More projections hold the
-        length, resolve the contacts more accurately and bring a stiff extensible rod, or a rod bending through them, to
-        its stiffness at long substeps, where too few leave it softer than its material, at a runtime cost growing
-        linearly with their number. The rods stay stable at any count. An odd count converges about half a projection
-        less than its number: it holds their length and stiffness between the even counts around it, which shows most
-        at a single projection. Defaults to 10.
+        Number of projections of the stretching and rod-rod contact constraints per substep, and of the bending of every
+        rod of a scene where one is too stiff for the substep to bend explicitly (see 'E' in the rod material). More
+        projections hold the length, resolve the contacts more accurately and bring a stiff extensible rod, or a rod
+        bending through them, to its stiffness at long substeps, where too few leave it softer than its material, at a
+        runtime cost growing linearly with their number. A projection of the bending costs about as much again per
+        projection, and its kernels compile longer, much longer with gradients. The rods stay stable at any count, their
+        twisting keeping its own limit (see 'G' in the rod material). An odd count converges about half a projection
+        less than its number: it holds their length and stiffness between the even counts around it, which shows most at
+        a single projection. Defaults to 10.
     contact_margin : float, optional
         The margin of the search for rod-rod contacts, in meters, where the rods have more pairs of edges than
         'multiplier_contact_candidates' lets them test at every substep. The pairs of edges further apart than the

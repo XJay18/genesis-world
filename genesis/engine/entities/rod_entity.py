@@ -330,7 +330,10 @@ class RodEntity(Entity):
         """
         Set whether some vertices are fixed, keeping their position at zero velocity.
 
-        Fixing a vertex sets its velocity to zero. This is part of the state (see 'RodSolver.set_verts_fixed').
+        Fixing a vertex sets its velocity to zero. This is part of the state (see 'RodSolver.set_verts_fixed'). Freeing
+        a vertex raises an error where the scene bends explicitly and the freed vertex would make the bending of its
+        rod unstable at the substep (see 'E' in the rod material): build the scene with it free, or take a shorter
+        substep.
 
         Parameters
         ----------
@@ -393,7 +396,11 @@ class RodEntity(Entity):
 
     @gs.assert_built
     def remove_vertex_constraints(self, verts_idx_local=None, envs_idx=None):
-        """Remove the constraints of some vertices (see 'set_vertex_constraints'), of all of them if None."""
+        """Remove the constraints of some vertices (see 'set_vertex_constraints'), of all of them if None.
+
+        This raises an error where a vertex left free would make the explicit bending of its rod unstable at the
+        substep, as freeing it does (see 'set_verts_fixed').
+        """
         verts_idx = self._get_global_idx(verts_idx_local, self.n_verts, self._v_start, unsafe=True, batched_idx=True)
         self._solver.remove_vertex_constraints(verts_idx, envs_idx)
 
