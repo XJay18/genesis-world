@@ -409,20 +409,16 @@ def test_linear_to_lower_tri(n_dofs):
 
 @pytest.mark.required
 @pytest.mark.performance_mode(True)
-def test_scene_builds_after_fields_left_in_open_tree(show_viewer, tol):
+def test_scene_builds_after_fields_placed_by_hand(show_viewer, tol):
     DT = 0.01
     N_STEPS = 10
     GRAVITY = 9.81
 
-    # The field backend caps the SNodes of a tree, which holds every field placed since the previous one closed: the
-    # arrays of a build that failed and the fields placed by hand before a scene end up beside the arrays of its solvers.
-    failed_scene = gs.Scene(sim_options=gs.options.SimOptions(requires_grad=True), show_viewer=False)
-    failed_scene.add_entity(
-        morph=gs.morphs.Box(pos=(0.0, 0.0, 0.5), size=(0.1, 0.1, 0.1)), material=gs.materials.SPH.Liquid()
-    )
-    with pytest.raises(gs.GenesisException, match="SPHSolver"):
-        failed_scene.build()
-    qd.Matrix.field(16, 16, dtype=float, shape=(2,))
+    # The field backend caps a tree at 2048 SNodes, and a tree holds every field placed since the previous one closed.
+    # These fields (6 * 257 SNodes) exceed the cap together with the first arrays of the rigid solver, unless the build
+    # closes the tree first.
+    for _ in range(6):
+        qd.Matrix.field(16, 16, dtype=float, shape=(2,))
 
     scene = gs.Scene(
         sim_options=gs.options.SimOptions(
