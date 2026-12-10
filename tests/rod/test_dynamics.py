@@ -98,13 +98,6 @@ def test_morphs_fall_freely_at_rest_shape(precision, height, tol_pos, tol_vel, a
     pos_init = [rod.get_verts_pos() for rod in rods]
     for rod in rods:
         assert_allclose(rod.get_energy(), 0.0, tol=gs.EPS)
-    # Setting a rod leaves the others as they are, down to the frames of their edges
-    state_init = scene.rod_solver.get_state().arrays
-    rods[0].set_position(pos_init[0])
-    state = scene.rod_solver.get_state().arrays
-    assert_equal(state["rod_state.verts.pos"], state_init["rod_state.verts.pos"])
-    for name in ("rod_state.edges.d1_ref", "rod_state.edges.d2_ref"):
-        assert_equal(state[name][rods[1].e_start :], state_init[name][rods[1].e_start :])
 
     # Every rod starts at its rest shape, so only the damped gravity acts and every vertex follows the same fall
     n_steps = 20
@@ -118,6 +111,70 @@ def test_morphs_fall_freely_at_rest_shape(precision, height, tol_pos, tol_vel, a
         assert_allclose(rod.get_verts_pos() - pos, (0.0, 0.0, fall), tol=tol_pos)
         # The rounding of a rest shape out of any plane sets its vertices vibrating, which averages out over the rod
         assert_allclose(rod.get_verts_vel().mean(dim=-2), (0.0, 0.0, vel), tol=tol_vel)
+
+
+@pytest.mark.required
+def test_setting_rod_leaves_other_rods_as_they_are(asset_tmp_path, show_viewer):
+    n_steps = 20
+    scene = gs.Scene(
+        sim_options=gs.options.SimOptions(
+            dt=1e-3,
+            substeps=5,
+        ),
+        viewer_options=gs.options.ViewerOptions(
+            camera_pos=(0.3, -1.0, 0.8),
+            camera_lookat=(0.3, 0.0, 0.5),
+        ),
+        show_viewer=show_viewer,
+    )
+    # A helix and a closed curve out of any plane (see test_morphs_fall_freely_at_rest_shape), whose edges lie along no
+    # axis, so that the transport of their frames to the tangents they belong to is the identity up to the rounding only
+    s = np.linspace(0.0, 1.0, 16)
+    file = str(asset_tmp_path / "rod_helix.npy")
+    np.save(file, np.stack([0.15 * s, 0.02 * np.sin(2 * np.pi * s), 0.02 * np.cos(2 * np.pi * s)], axis=-1))
+    s = np.linspace(0.0, 2.0 * np.pi, 24, endpoint=False)
+    loop_file = str(asset_tmp_path / "rod_twisted_loop.npy")
+    np.save(loop_file, 0.05 * np.stack([np.cos(s), np.sin(s), 0.6 * np.sin(2.0 * s) + 0.3 * np.cos(3.0 * s)], axis=-1))
+    morphs = (
+        gs.morphs.ParameterizedRod(
+            n_vertices=16,
+            interval=0.01,
+            pos=(0.0, 0.0, 0.5),
+        ),
+        gs.morphs.Rod(
+            file=file,
+            pos=(0.3, 0.0, 0.5),
+        ),
+        gs.morphs.Rod(
+            file=loop_file,
+            pos=(0.6, 0.0, 0.5),
+            is_loop=True,
+        ),
+    )
+    rods = [
+        scene.add_entity(
+            morph=morph,
+            material=gs.materials.Rod.Base(
+                E=1e5,
+                G=1e4,
+                segment_radius=0.005,
+            ),
+        )
+        for morph in morphs
+    ]
+    scene.build(n_envs=2)
+
+    # The first rod is moved in the first environment only. The frames of the edges of the others set their twist, which
+    # turns their edges and bends them once stepped, so that the environments would part if the setter moved the frames
+    # of the edges it does not set by their rounding.
+    pos = rods[0].get_verts_pos()[:1]
+    pos[..., 2] += 0.05
+    rods[0].set_position(pos, envs_idx=[0])
+    for _ in range(n_steps):
+        scene.step()
+    for rod in rods[1:]:
+        for state in (rod.get_verts_pos(), rod.get_verts_vel(), rod.get_edges_theta()):
+            assert_equal(state[0], state[1])
 
 
 @pytest.mark.required

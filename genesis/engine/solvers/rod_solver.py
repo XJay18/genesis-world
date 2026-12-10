@@ -205,13 +205,15 @@ class RodVertsState(Data, kind=DataKind.STATE, shape=(ROD_VERTS, ENVS)):
     is_fixed: qd.Tensor = field(bool)
     # A constrained vertex follows its target, given in the frame of the rigid link 'link_idx', or in the world frame
     # for -1. Setting the constraint changes neither its position nor its velocity, which it keeps up to the next
-    # substep. It stands at the target from the start of every substep, placed by the pose the rigid solver reached for
-    # the end of the substep, so that the projections and the friction see it move with its link. The jump of a vertex
-    # attached to a target away from it is thus a displacement of its first substep, which the rod-rod friction and the
-    # stretching damping see as a move. It moves at the velocity of the link at the target, at rest for a world-frame
-    # target, which only the setter moves, and keeps that velocity once released, unless it is fixed. The velocity of
-    # the link, rather than the move over the substep, keeps the jump out of its velocity. The setters of the velocity
-    # and of the fixed vertices leave it unchanged.
+    # substep. From the start of every substep, it stays at the target placed by the pose the rigid solver reached for
+    # the end of the substep, so that the projections and the friction see it move with its link. It is placed there
+    # from its position at the start of the substep plus its displacement to the target, which rounds once more, so that
+    # it sits within the rounding of the target rather than on it. The jump of a vertex attached to a target away from
+    # it is thus a displacement of its first substep, which the rod-rod friction and the stretching damping see as a
+    # move. It moves at the velocity of the link at the target, at rest for a world-frame target, which only the setter
+    # moves, and keeps that velocity once released, unless it is fixed. The velocity of the link, rather than the move
+    # over the substep, keeps the jump out of its velocity. The setters of the velocity and of the fixed vertices leave
+    # it unchanged.
     is_constrained: qd.Tensor = field(bool)
     link_idx: qd.Tensor = field(int)
     target_pos: qd.Tensor = field((float, 3), grad=True)
@@ -2020,17 +2022,20 @@ def kernel_set_rod_verts_vector(
 def kernel_transport_rod_frames(
     verts_idx: qd.types.ndarray(),
     envs_idx: qd.types.ndarray(),
-    verts_set: qd.types.ndarray(),
+    is_vert_set: qd.types.ndarray(),
     rod_state: RodState,
     rod_info: RodInfo,
 ):
-    """Carry the reference frames of the edges of the vertices set (see 'kernel_set_rod_verts_vector') to their current
-    tangents, from the tangents the frames belong to, the other edges keeping theirs. `verts_set` is an empty mask of
-    the vertices per environment of `envs_idx`, which the kernel fills."""
+    """Carry the reference frames of the edges of the vertices set to their current tangents.
+
+    The frames are carried from the tangents they belong to, and the other edges keep theirs (see
+    'kernel_set_rod_verts_vector'). `is_vert_set` is an empty mask of the vertices per environment of `envs_idx`, which
+    the kernel fills.
+    """
     for i_v_, i_b_ in qd.ndrange(verts_idx.shape[1], envs_idx.shape[0]):
         i_v = verts_idx[i_b_, i_v_]
         if i_v >= 0:
-            verts_set[i_b_, i_v] = True
+            is_vert_set[i_b_, i_v] = True
     for i_e, i_b_ in qd.ndrange(
         rod_state.edges.theta.shape[0], envs_idx.shape[0], axes=qd.static(eoa(rod_state.edges.theta))
     ):
@@ -2040,7 +2045,7 @@ def kernel_transport_rod_frames(
         d1_ref_next, d2_ref_next = d1_ref, d2_ref
         # The transport of a frame to the tangent it belongs to is the identity up to the rounding only, which would
         # otherwise move the frames of every rod by their rounding each time one is set
-        if verts_set[i_b_, i_v_s] or verts_set[i_b_, i_v_e]:
+        if is_vert_set[i_b_, i_v_s] or is_vert_set[i_b_, i_v_e]:
             t_prev = d1_ref.cross(d2_ref).normalized()
             t_next = (rod_state.verts.pos[i_v_e, i_b] - rod_state.verts.pos[i_v_s, i_b]).normalized()
             d1_ref_next = func_parallel_transport(t_prev, t_next, d1_ref, rod_info.EPS[None])
@@ -2614,8 +2619,8 @@ class RodSolver(GravityMixin, TimeBasedMixin, Solver):
             pos, verts_idx, self.n_verts, "verts_idx", envs_idx, (3,), batched_idx=True
         )
         kernel_set_rod_verts_vector(verts_idx, envs_idx, pos, self.rod_state, self.rod_config, is_pos=True)
-        verts_set = torch.zeros((len(envs_idx), self.n_verts), dtype=gs.tc_bool, device=gs.device)
-        kernel_transport_rod_frames(verts_idx, envs_idx, verts_set, self.rod_state, self.rod_info)
+        is_vert_set = torch.zeros((len(envs_idx), self.n_verts), dtype=gs.tc_bool, device=gs.device)
+        kernel_transport_rod_frames(verts_idx, envs_idx, is_vert_set, self.rod_state, self.rod_info)
         kernel_commit_rod_frames(envs_idx, self.rod_state)
         self.clear_errno(envs_idx)
 
