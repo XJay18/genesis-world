@@ -256,13 +256,13 @@ class RodVertsState(Data, kind=DataKind.STATE, shape=(ROD_VERTS, ENVS)):
     # and 'dp_friction' by the next one (see 'RodConfig.is_deterministic')
     dp_contact_sums: CarryFreeSums = field(kind=DataKind.SCRATCH)
     dp_friction_sums: CarryFreeSums = field(kind=DataKind.SCRATCH)
+    # The number of rod-rod contacts whose friction moves the vertex at the substep, over which they share their moves
+    # of the vertex (see func_edge_pair_shares), each counting 1, exactly in floating point whatever their order
+    n_friction_contacts: qd.Tensor = field(float, kind=DataKind.SCRATCH, labels=ROD_CONTACTS)
     # The weights of the rod-rod contacts of the vertex, summed in an order independent of the threads (up to their
     # truncation below the lowest unit), slot i_v holding vertex i_v, and read into 'n_contacts' before the contacts
     # share their moves (see 'RodConfig.is_deterministic')
     n_contacts_sums: CarryFreeSums = field(kind=DataKind.SCRATCH)
-    # The number of rod-rod contacts whose friction moves the vertex at the substep, over which they share their moves
-    # of the vertex (see func_edge_pair_shares), each counting 1, exactly in floating point whatever their order
-    n_friction_contacts: qd.Tensor = field(float, kind=DataKind.SCRATCH, labels=ROD_CONTACTS)
 
 
 class RodEdgesState(Data, kind=DataKind.STATE, shape=(ROD_EDGES, ENVS)):
@@ -675,26 +675,17 @@ def func_add_edge_pair_sums(
 
 
 @qd.func
-def func_count_edge_pair_contact(
-    i_b: int,
-    verts_idx: qd.types.vector(4, dtype=qd.i32),
+def func_edge_pair_counting_verts(
     weights: qd.types.vector(4),
     inv_masses: qd.types.vector(4),
     is_t_held: bool,
     is_u_held: bool,
-    weight_count: float,
-    n_contacts: qd.Tensor,
-    n_contacts_sums: CarryFreeSums,
-    is_exact: qd.template(),
-):
-    """Add a contact of a pair of edges, by its weight in the counts, to the counts of contacts of the vertices it
-    moves.
+) -> qd.types.vector(4, dtype=qd.i32):
+    """Return which of the four vertices of a pair of edges in contact count the contact, 1 for each that does.
 
     A vertex counts the contact where it moves, with a nonzero inverse mass and weight in its closest point. A vertex
     of zero weight at a parameter on the interior side of its end counts it too: its weight grows on the side whose
-    derivative the closest points take (see func_closest_points_of_edges). With `is_exact`, the weight adds to the
-    carry-free sums of the vertices, read into the counts before any contact computes its correction, and the sums are
-    left untouched otherwise (the friction's counts, exact in floating point).
+    derivative the closest points take (see func_closest_points_of_edges).
     """
     is_counted = qd.Vector.zero(gs.qd_int, 4)
     for i_c_v in qd.static(range(4)):
@@ -703,17 +694,7 @@ def func_count_edge_pair_contact(
             is_end_held = is_u_held
         if inv_masses[i_c_v] > 0.0 and (weights[i_c_v] > 0.0 or not is_end_held):
             is_counted[i_c_v] = 1
-    if qd.static(is_exact):
-        # A runtime loop over the vertices keeps a single inlined copy of the bin updates
-        for i_c_v in range(4):
-            if is_counted[i_c_v]:
-                func_carry_free_sum_add(verts_idx[i_c_v], i_b, weight_count, n_contacts_sums)
-    else:
-        # The backward differentiates the atomic adds (see 'RodConfig.is_deterministic'), unrolled as its other loops
-        # over the vertices of a pair
-        for i_c_v in qd.static(range(4)):
-            if is_counted[i_c_v]:
-                qd.atomic_add(n_contacts[verts_idx[i_c_v], i_b], weight_count)
+    return is_counted
 
 
 @qd.func
@@ -735,7 +716,7 @@ def func_edge_pair_shares(
     others smoothly (see func_project_rod_edge_pair). The shares of the vertices of each edge are then scaled to the
     same sum, the smaller of the two edges' sums, so that the two edges take opposite impulses whatever the counts of
     their vertices and the contacts conserve the momentum of the rods. Neither edge moves further than its own shares
-    ask. `n_contacts` holds the counts of the vertices (see func_count_edge_pair_contact): a vertex counting no contact,
+    ask. `n_contacts` holds the counts of the vertices (see func_edge_pair_counting_verts): a vertex counting no contact,
     as an immovable one, takes its whole share. The friction counts its contacts with weight 1.
     """
     shares = qd.Vector(
@@ -1580,18 +1561,18 @@ def func_project_rod_edge_pair(
     weight_count = qd.min(penetration / (rod_info.contact_count_depth[None] * radius_sum), 1.0)
     if qd.static(is_counting):
         if is_contact:
-            func_count_edge_pair_contact(
-                i_b,
-                verts_idx,
-                weights,
-                inv_masses,
-                is_t_held,
-                is_u_held,
-                weight_count,
-                rod_state.verts.n_contacts,
-                rod_state.verts.n_contacts_sums,
-                is_exact,
-            )
+            is_counted = func_edge_pair_counting_verts(weights, inv_masses, is_t_held, is_u_held)
+            if qd.static(is_exact):
+                # A runtime loop over the vertices keeps a single inlined copy of the bin updates
+                for i_c_v in range(4):
+                    if is_counted[i_c_v]:
+                        func_carry_free_sum_add(verts_idx[i_c_v], i_b, weight_count, rod_state.verts.n_contacts_sums)
+            else:
+                # FIXME: quadrants (U6, not filed yet) - a runtime loop would keep one vertex's adjoint of the weight;
+                # unrolled, the atomic adds the backward differentiates compile four times.
+                for i_c_v in qd.static(range(4)):
+                    if is_counted[i_c_v]:
+                        qd.atomic_add(rod_state.verts.n_contacts[verts_idx[i_c_v], i_b], weight_count)
     else:
         impulse_normal = gs.qd_float(0.0)
         if is_contact:
@@ -1802,18 +1783,11 @@ def func_project_rod_friction(rod_state: RodState, rod_info: RodInfo, rod_config
                     )
                     if (weights * weights).dot(inv_masses) > rod_info.EPS[None]:
                         if qd.static(i_pass == 0):
-                            func_count_edge_pair_contact(
-                                i_b,
-                                verts_idx,
-                                weights,
-                                inv_masses,
-                                is_t_held,
-                                is_u_held,
-                                1.0,
-                                rod_state.verts.n_friction_contacts,
-                                rod_state.verts.n_contacts_sums,
-                                is_exact=False,
-                            )
+                            # Each contact counts 1, exactly in floating point whatever the order of the adds
+                            is_counted = func_edge_pair_counting_verts(weights, inv_masses, is_t_held, is_u_held)
+                            for i_c_v in range(4):
+                                if is_counted[i_c_v]:
+                                    qd.atomic_add(rod_state.verts.n_friction_contacts[verts_idx[i_c_v], i_b], 1.0)
                         else:
                             # The displacement of the closest points over the substep, each point keeping its place
                             # along its edge

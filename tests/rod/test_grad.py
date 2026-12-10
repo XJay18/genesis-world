@@ -244,9 +244,9 @@ def test_initial_state_and_stiffness_grad_matches_fd(case, backend, two_pad_grip
     # stretching stiffness are pinned to their own floors: below the cap, the derivative of the stiffness is a hundred
     # times smaller than at 1e6, the drift its force pulls back shrinking as it stiffens, and sits at a higher floor.
     is_rod_contact = case in ("contact", "contact_broadphase", "contact_stale", "contact_rest")
-    is_near_cap = case in ("inextensible_stiff", "inextensible_near_cap")
+    is_stiff_inextensible = case in ("inextensible_stiff", "inextensible_near_cap")
     steps_and_tols = {
-        "pos": (1e-8 if is_rod_contact else 1e-7, 2e-6 if is_near_cap else 5e-5),
+        "pos": (1e-8 if is_rod_contact else 1e-7, 2e-6 if is_stiff_inextensible else 5e-5),
         "vel": (
             {
                 "free_box": 3e-7,
@@ -282,7 +282,7 @@ def test_initial_state_and_stiffness_grad_matches_fd(case, backend, two_pad_grip
             1e-3 if case in ("inextensible", "inextensible_near_cap") else 1e-5 if is_rod_contact else 1e-4,
             1e-4 if case == "inextensible_near_cap" else 5e-5,
         ),
-        "G": (3e-4, 2e-6 if is_near_cap else 5e-6),
+        "G": (3e-4, 2e-6 if is_stiff_inextensible else 5e-6),
         "D": (1e-3, 5e-6),
     }
     for name, value in inputs.items():
