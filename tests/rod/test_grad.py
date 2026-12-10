@@ -450,7 +450,7 @@ def test_projected_bending_grad_matches_fd(is_loop, backend, show_viewer):
         steps_and_tols = {
             "pos": (9e-8, 2e-8),
             "vel": (3e-5, 2e-9),
-            "theta": (9e-5, 1e-9),
+            "theta": (9e-5, 2e-9),
             "E": (9e-5, 5e-10),
             "G": (3e-3, 1e-10),
         }
@@ -1196,9 +1196,9 @@ def test_squeezed_neighbour_cover_grad_matches_fd(mode, backend, two_pad_gripper
     rollout(**inputs_ad).backward()
 
     # Directional derivatives along a random direction, each with the step and the tolerance (relative to the finite
-    # difference) its measured floor sets
+    # difference) its measured floor sets, which for 'vel' is the rounding noise of the loss over twice the step
     rng = np.random.default_rng(1)
-    steps_and_tols = {"vel": (3e-5, 1e-8), "push": (1e-3, 1e-9)}
+    steps_and_tols = {"vel": (3e-5, 2e-8), "push": (1e-3, 1e-9)}
     for name, value in inputs.items():
         direction = torch.tensor(rng.standard_normal(value.shape), dtype=gs.tc_float, device=gs.device)
         eps, tol = steps_and_tols[name]

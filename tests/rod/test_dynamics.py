@@ -17,7 +17,9 @@ pytestmark = [pytest.mark.precision("64")]
 
 
 @pytest.mark.required
-def test_morphs_fall_freely_at_rest_shape(asset_tmp_path, show_viewer):
+# In single precision at 100 m, the positions are spaced by about 1e-5 m, more than the fall of a substep from rest
+@pytest.mark.parametrize("precision, height, tol_pos, tol_vel", [("64", 0.5, 2e-15, 5e-16), ("32", 100.0, 1e-4, 5e-7)])
+def test_morphs_fall_freely_at_rest_shape(precision, height, tol_pos, tol_vel, asset_tmp_path, show_viewer):
     dt, substeps, damping, gravity = 1e-3, 5, 10.0, -9.81
     scene = gs.Scene(
         sim_options=gs.options.SimOptions(
@@ -29,8 +31,8 @@ def test_morphs_fall_freely_at_rest_shape(asset_tmp_path, show_viewer):
             damping=damping,
         ),
         viewer_options=gs.options.ViewerOptions(
-            camera_pos=(0.6, -1.5, 1.0),
-            camera_lookat=(0.6, 0.0, 0.5),
+            camera_pos=(0.6, -1.5, height + 0.5),
+            camera_lookat=(0.6, 0.0, height),
         ),
         show_viewer=show_viewer,
     )
@@ -46,27 +48,27 @@ def test_morphs_fall_freely_at_rest_shape(asset_tmp_path, show_viewer):
             type="rod",
             n_vertices=16,
             interval=0.01,
-            pos=(0.0, 0.0, 0.5),
+            pos=(0.0, 0.0, height),
         ),
         gs.morphs.ParameterizedRod(
             type="circle",
             n_vertices=16,
             radius=0.05,
-            pos=(0.3, 0.0, 0.5),
+            pos=(0.3, 0.0, height),
         ),
         gs.morphs.ParameterizedRod(
             type="half_circle",
             n_vertices=16,
             radius=0.05,
-            pos=(0.6, 0.0, 0.5),
+            pos=(0.6, 0.0, height),
         ),
         gs.morphs.Rod(
             file=file,
-            pos=(0.9, 0.0, 0.5),
+            pos=(0.9, 0.0, height),
         ),
         gs.morphs.Rod(
             file=loop_file,
-            pos=(1.2, 0.0, 0.5),
+            pos=(1.2, 0.0, height),
             is_loop=True,
         ),
     )
@@ -108,7 +110,102 @@ def test_morphs_fall_freely_at_rest_shape(asset_tmp_path, show_viewer):
         vel = vel * math.exp(-substep_dt * damping) + substep_dt * gravity
         fall += substep_dt * vel
     for rod, pos in zip(rods, pos_init):
-        assert_allclose(rod.get_verts_pos() - pos, (0.0, 0.0, fall), tol=1e-10)
+        assert_allclose(rod.get_verts_pos() - pos, (0.0, 0.0, fall), tol=tol_pos)
+        # The rounding of a rest shape out of any plane sets its vertices vibrating, which averages out over the rod
+        assert_allclose(rod.get_verts_vel().mean(dim=-2), (0.0, 0.0, vel), tol=tol_vel)
+
+
+@pytest.mark.required
+# A turn about the vertical leaves the vertical coordinates as they are and rounds the others near the axis of the
+# turn. The placement of the vertices at the end of a substep rounds their height, which can leave a rod and its turned
+# copy spacings of the height apart: two at 0.5 m in double precision (2.2e-16 m), one at 100 m in single precision
+# (7.6e-6 m). Their velocities differ by the rounding of their displacements over the substep.
+@pytest.mark.parametrize("precision, height, tol_pos, tol_vel", [("64", 0.5, 5e-16, 2e-12), ("32", 100.0, 2e-5, 1e-3)])
+def test_setting_rod_carries_its_frames_alone(precision, height, tol_pos, tol_vel, asset_tmp_path, show_viewer):
+    scene = gs.Scene(
+        sim_options=gs.options.SimOptions(
+            dt=1e-3,
+            substeps=5,
+        ),
+        viewer_options=gs.options.ViewerOptions(
+            camera_pos=(0.3, -1.0, height + 0.3),
+            camera_lookat=(0.3, 0.0, height),
+        ),
+        show_viewer=show_viewer,
+    )
+    # A helix and a closed curve out of any plane, whose edges lie along no axis, so that the transport of their frames
+    # to the tangents they belong to is the identity up to the rounding only
+    s = np.linspace(0.0, 1.0, 16)
+    file = str(asset_tmp_path / "rod_helix.npy")
+    np.save(file, np.stack([0.15 * s, 0.02 * np.sin(2 * np.pi * s), 0.02 * np.cos(2 * np.pi * s)], axis=-1))
+    s = np.linspace(0.0, 2.0 * np.pi, 24, endpoint=False)
+    loop_file = str(asset_tmp_path / "rod_twisted_loop.npy")
+    np.save(loop_file, 0.05 * np.stack([np.cos(s), np.sin(s), 0.6 * np.sin(2.0 * s) + 0.3 * np.cos(3.0 * s)], axis=-1))
+    morphs = (
+        gs.morphs.ParameterizedRod(
+            n_vertices=16,
+            interval=0.01,
+            pos=(0.0, 0.0, height),
+        ),
+        gs.morphs.Rod(
+            file=file,
+            pos=(0.3, 0.0, height),
+        ),
+        gs.morphs.Rod(
+            file=loop_file,
+            pos=(0.6, 0.0, height),
+            is_loop=True,
+        ),
+    )
+    # Thin enough for the wound helix below to stay clear of itself: its nearest edges that collide, three apart, come
+    # within 0.0198 m of each other, about twice their contact distance
+    rods = [
+        scene.add_entity(
+            morph=morph,
+            material=gs.materials.Rod.Base(
+                segment_radius=0.005,
+            ),
+        )
+        for morph in morphs
+    ]
+    scene.build(n_envs=2)
+
+    # A step from the build, the reference of the other rods. Their frames set their twist and their bending, which a
+    # single step already turns into the velocity of every vertex, so that one step shows a frame moved by its rounding.
+    scene.step()
+    states_ref = [(rod.get_verts_pos(), rod.get_verts_vel(), rod.get_edges_theta()) for rod in rods[1:]]
+    scene.reset()
+
+    # The first rod is wound into a twisted helix about the vertical, keeping its edge lengths, in both environments,
+    # then turned about the vertical in the first one only. Every edge of the helix makes the same angle with the
+    # vertical, so that the frames carried with the tangents differ from the turned ones by the same rotation about
+    # every edge, which keeps the twist of the rod. Round and straight at rest, it then moves as the turned copy of
+    # itself in the second environment. Frames left behind would no longer be normal to their edges.
+    angle_step, pitch = 0.3, 0.01
+    interval = rods[0].get_total_length()[0] / rods[0].n_edges
+    helix_radius = math.sqrt(interval**2 - (pitch * angle_step) ** 2) / (2.0 * math.sin(0.5 * angle_step))
+    angles = angle_step * np.arange(rods[0].n_verts)
+    rods[0].set_position(
+        np.stack([helix_radius * np.cos(angles), helix_radius * np.sin(angles), height + pitch * angles], axis=-1)
+    )
+    rods[0].set_edges_theta(0.5 * np.sin(np.linspace(0.0, 3.0, rods[0].n_edges)))
+    theta = rods[0].get_edges_theta()
+    rot = torch.tensor(
+        ((math.cos(1.0), -math.sin(1.0), 0.0), (math.sin(1.0), math.cos(1.0), 0.0), (0.0, 0.0, 1.0)),
+        dtype=gs.tc_float,
+        device=gs.device,
+    )
+    rods[0].set_position(rods[0].get_verts_pos()[:1] @ rot.T, envs_idx=[0])
+    assert_equal(rods[0].get_edges_theta(), theta)
+    scene.step()
+    pos, vel = rods[0].get_verts_pos(), rods[0].get_verts_vel()
+    assert_allclose(pos[0], pos[1] @ rot.T, atol=tol_pos)
+    assert_allclose(vel[0], vel[1] @ rot.T, atol=tol_vel)
+    # The other rods are left as they are, down to the frames of their edges, by the setting of both environments as by
+    # that of the first alone
+    for rod, rod_states_ref in zip(rods[1:], states_ref):
+        for state, state_ref in zip((rod.get_verts_pos(), rod.get_verts_vel(), rod.get_edges_theta()), rod_states_ref):
+            assert_equal(state, state_ref)
 
 
 @pytest.mark.required
@@ -900,9 +997,10 @@ def test_vertex_constraints_reset_with_state(show_viewer):
             # Both sides round the same velocities, under 0.5 m/s, in a different order: about two ulp of them apart
             assert_allclose(rod.get_verts_vel()[:, verts_idx], verts_vel, atol=1e-16)
         # The projections see the held vertices move with the cube, so that the free edge ends every substep at its
-        # length, up to the rounding of its coordinates of about 0.5 m: about two ulp of them
+        # length, up to the rounding of its coordinates of about 0.5 m, which their placement from the start of the
+        # substep and the displacement over it rounds once more: about three ulp of them
         tether_pos = tether.get_verts_pos()
-        assert_allclose(torch.linalg.norm(tether_pos[:, 2] - tether_pos[:, 1], dim=-1), tether_edge_length, atol=2e-16)
+        assert_allclose(torch.linalg.norm(tether_pos[:, 2] - tether_pos[:, 1], dim=-1), tether_edge_length, atol=5e-16)
     assert_allclose(rods[0].get_verts_pos()[:, :2], pos_init[0][:, :2], tol=gs.EPS)
     assert_allclose(rods[1].get_verts_pos()[1, 2], pos_init[1][1, 2] + shift, tol=gs.EPS)
     assert_allclose(rods[2].get_verts_pos(), pos_init[2], tol=gs.EPS)
