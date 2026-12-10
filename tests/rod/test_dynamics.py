@@ -116,9 +116,9 @@ def test_morphs_fall_freely_at_rest_shape(precision, height, tol_pos, tol_vel, a
 @pytest.mark.required
 # A turn about the vertical leaves the vertical coordinates as they are and rounds the others near the axis of the
 # turn. The placement of the vertices at the end of a substep rounds their height, which can leave a rod and its turned
-# copy one spacing of the height apart: 1.1e-16 m at 0.5 m in double precision, 7.6e-6 m at 100 m in single precision.
-# Their velocities differ by the rounding of their displacements over the substep.
-@pytest.mark.parametrize("precision, height, tol_pos, tol_vel", [("64", 0.5, 5e-16, 2e-12), ("32", 100.0, 2e-5, 2e-3)])
+# copy spacings of the height apart: two at 0.5 m in double precision (2.2e-16 m), one at 100 m in single precision
+# (7.6e-6 m). Their velocities differ by the rounding of their displacements over the substep.
+@pytest.mark.parametrize("precision, height, tol_pos, tol_vel", [("64", 0.5, 5e-16, 2e-12), ("32", 100.0, 2e-5, 1e-3)])
 def test_setting_rod_carries_its_frames_alone(precision, height, tol_pos, tol_vel, asset_tmp_path, show_viewer):
     scene = gs.Scene(
         sim_options=gs.options.SimOptions(
@@ -180,7 +180,7 @@ def test_setting_rod_carries_its_frames_alone(precision, height, tol_pos, tol_ve
     # every edge, which keeps the twist of the rod. Round and straight at rest, it then moves as the turned copy of
     # itself in the second environment. Frames left behind would no longer be normal to their edges.
     angle_step, pitch = 0.3, 0.01
-    interval = float(rods[0].get_total_length()[0]) / rods[0].n_edges
+    interval = rods[0].get_total_length()[0] / rods[0].n_edges
     helix_radius = math.sqrt(interval**2 - (pitch * angle_step) ** 2) / (2.0 * math.sin(0.5 * angle_step))
     angles = angle_step * np.arange(rods[0].n_verts)
     rods[0].set_position(
