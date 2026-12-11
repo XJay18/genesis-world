@@ -706,8 +706,9 @@ def test_spinning_rod_keeps_angular_momentum(is_projected, asset_tmp_path, show_
 
 
 @pytest.mark.required
+@pytest.mark.parametrize("is_projected", [False, True])
 @pytest.mark.parametrize("n_pbd_iters", [10, 9])
-def test_inextensible_edge_lengths_and_checkpoint(n_pbd_iters, show_viewer):
+def test_inextensible_edge_lengths_and_checkpoint(n_pbd_iters, is_projected, show_viewer):
     n_verts, interval = 50, 0.01
     scene = gs.Scene(
         sim_options=gs.options.SimOptions(
@@ -755,7 +756,9 @@ def test_inextensible_edge_lengths_and_checkpoint(n_pbd_iters, show_viewer):
         ),
     )
     # A rod hanging from its top vertex, its bottom one pulled down by a constraint, which stretches it between two
-    # vertices that the projections leave in place
+    # vertices that the projections leave in place. Its projected variant takes a bending stiffness past the 1.4e8 that
+    # explicit bending integrates stably at this substep (see the material), so that the projections resolve the bending
+    # of every rod
     rod_pulled = scene.add_entity(
         morph=gs.morphs.ParameterizedRod(
             n_vertices=n_verts,
@@ -766,12 +769,13 @@ def test_inextensible_edge_lengths_and_checkpoint(n_pbd_iters, show_viewer):
         ),
         material=gs.materials.Rod.Base(
             K=0.0,
-            E=1e5,
+            E=5e8 if is_projected else 1e5,
             G=1e4,
             segment_radius=0.005,
         ),
     )
     scene.build(n_envs=8)
+    assert scene.sim.rod_solver.rod_config.has_bending_projection == is_projected
     rod.set_verts_fixed(True, [0, 1])
     rod_stiff.set_verts_fixed(True, [0, 1])
     pulled_target = rod_pulled.get_verts_pos()[0, 0]
