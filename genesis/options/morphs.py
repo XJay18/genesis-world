@@ -1743,8 +1743,22 @@ class RodMixin(Options):
     Parameters
     ----------
     rest_state : str, optional
-        The shape the rod relaxes to: "default" for the initial shape, "straight" for a straight rod with the same edge
-        lengths. A loop has no straight rest shape. Defaults to "default".
+        The shape the rod relaxes to: "default" for the initial shape, "straight" for a straight rod with the edge
+        lengths of the initial shape, both scaled to 'rest_length' when it is set. A loop has no straight rest shape.
+        Defaults to "default".
+    rest_length : float or None, optional
+        The length the rod relaxes to, in meters: its rest shape is the one 'rest_state' gives, scaled to this length,
+        and a linear density weighs the rod at this length. A length shorter than the initial shape starts the rod
+        stretched, pre-tensioned like a rubber band put around a bundle, with the tension that its material's stiffness
+        K sets on its strain. A longer one starts it compressed. It needs an extensible material. The cost is the
+        substep. The bending limit of the material's E holds at the rest length and mass of the edges, so shorter rest
+        edges lower it, past which the projections resolve the bending of the scene (see 'E' of the material). A
+        stretched rod springs back at the speed of sound in it, c = sqrt(K pi r^2 / linear density), r being its radius.
+        A frictionless rigid geom it is wrapped around reliably holds it while c times the substep stays below half the
+        rest length of its edges. A friction of 0.9 holds it up to about 1.5 rest edges per substep, and up to about 4
+        at strains below 1. Its edges cut no deeper than r into what they wrap while the longest of them, at any time
+        and as first placed, stays shorter than sqrt(8 R r), R being the radius they wrap at. Beyond these bounds, the
+        rod can slip through thin geoms. None keeps the length of the initial shape. Defaults to None.
     fixed : bool or sequence of int, optional
         The vertices of the rod that keep their position, at zero velocity: True for every vertex, or the indices of
         some vertices, a negative index counting from the last vertex (`(0, 1)` clamps the position and the direction
@@ -1752,6 +1766,7 @@ class RodMixin(Options):
     """
 
     rest_state: Literal["default", "straight"] = "default"
+    rest_length: PositiveFloat | None = None
     fixed: StrictBool | IArrayType = False
 
 
@@ -1780,6 +1795,8 @@ class Rod(FileMorph, RodMixin):
         Whether the last vertex connects back to the first one. Defaults to False.
     rest_state : str, optional
         See RodMixin. Defaults to "default".
+    rest_length : float or None, optional
+        See RodMixin. Defaults to None.
     fixed : bool or sequence of int, optional
         See RodMixin. Defaults to False.
     """
@@ -1828,6 +1845,8 @@ class ParameterizedRod(Morph, RodMixin):
         `euler` will be ignored. Defaults to None.
     rest_state : str, optional
         See RodMixin. Defaults to "default".
+    rest_length : float or None, optional
+        See RodMixin. Defaults to None.
     fixed : bool or sequence of int, optional
         See RodMixin. Defaults to False.
     """

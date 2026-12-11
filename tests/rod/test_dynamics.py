@@ -736,17 +736,33 @@ def test_inextensible_edge_lengths_and_checkpoint(n_pbd_iters, show_viewer):
             segment_radius=0.005,
         ),
     )
+    # A light stiff rod, whose stretching force on the drift of length would be stable only below a substep of
+    # sqrt(m l / (K pi r^2)) = 0.11 ms if its stiffness applied in full
+    rod_stiff = scene.add_entity(
+        morph=gs.morphs.ParameterizedRod(
+            n_vertices=n_verts,
+            interval=interval,
+            pos=(0.0, 0.5, 0.5),
+        ),
+        material=gs.materials.Rod.Base(
+            K=1e6,
+            E=1e5,
+            G=1e4,
+            segment_mass=1e-4,
+            segment_radius=0.005,
+        ),
+    )
     scene.build(n_envs=8)
     rod.set_verts_fixed(True, [0, 1])
+    rod_stiff.set_verts_fixed(True, [0, 1])
 
     length_errors = []
     for _ in range(150):
         scene.step()
-        pos = rod.get_verts_pos()
-        length_errors.append((torch.linalg.norm(pos.diff(dim=1), dim=-1) / interval - 1.0).abs().max())
-    pos = rod.get_verts_pos()
-    # The rod swings down from its fixed end
-    assert (pos[:, -1, 2] < 0.5 - 0.05).all()
+        pos = torch.stack([rod.get_verts_pos(), rod_stiff.get_verts_pos()])
+        length_errors.append((torch.linalg.norm(pos.diff(dim=2), dim=-1) / interval - 1.0).abs().max())
+    # The rods swing down from their fixed ends
+    assert (pos[:, :, -1, 2] < 0.5 - 0.05).all()
     # Each of the k projections of a substep h passes half of the length error of an edge on to its neighbours, which
     # leaves an edge pulling vertices of mass m with a tension T stretched by 2 h^2 T / (k m l) on average with its
     # neighbour, and every other edge by twice that for an even k. Swinging down, the rod pulls its clamp with less
@@ -755,7 +771,7 @@ def test_inextensible_edge_lengths_and_checkpoint(n_pbd_iters, show_viewer):
     # a projection and leaves neighbouring edges stretched alike: 2 h^2 (n_verts - 2) g / ((k - 1/2) l), 4.4e-4 at 9.
     assert max(length_errors) < (1e-3 if n_pbd_iters % 2 == 0 else 5e-4)
     # Every projection is gathered per vertex in a fixed order, so identical environments stay bitwise identical
-    assert_equal(pos, pos[:1].expand_as(pos))
+    assert_equal(pos, pos[:, :1].expand_as(pos))
 
     # A checkpoint of the simulation resumes it exactly
     checkpoint = scene.sim.__getstate__()
@@ -817,6 +833,129 @@ def test_straight_rest_state(show_viewer):
         scene.step()
     assert_allclose(end_to_end_distance(rods[0]), distances_init[0], tol=gs.EPS)
     assert end_to_end_distance(rods[1]) > distances_init[1] + 1e-3
+
+
+@pytest.mark.required
+def test_rest_length_pretensions_rod(show_viewer):
+    dt, substeps, damping = 1e-3, 2, 300.0
+    scene = gs.Scene(
+        sim_options=gs.options.SimOptions(
+            dt=dt,
+            substeps=substeps,
+            gravity=(0.0, 0.0, 0.0),
+        ),
+        # The damping settles the free loop without its overshooting into compression, where it would crumple
+        rod_options=gs.options.RodOptions(
+            damping=damping,
+        ),
+        viewer_options=gs.options.ViewerOptions(
+            camera_pos=(0.2, -0.5, 0.7),
+            camera_lookat=(0.2, 0.0, 0.5),
+        ),
+        show_viewer=show_viewer,
+    )
+    # Soft bands of 25 kPa, 2 mm radius and 50 g/m, in which sound travels at sqrt(K pi r^2 / linear_density) = 2.5 m/s,
+    # half a rest edge per substep at most, so that the cylinder holds them (see 'RodMixin.rest_length'). Their bending
+    # stiffness stays within its limit at the shortened rest edges.
+    stiffness, bending_stiffness, radius, linear_density = 2.5e4, 1e4, 0.002, 0.05
+    n_verts, cylinder_radius, rest_length_around, rest_length_free = 32, 0.015, 0.08, 0.1
+    band_material = gs.materials.Rod.Base(
+        K=stiffness,
+        E=bending_stiffness,
+        inextensible=False,
+        linear_density=linear_density,
+        segment_radius=radius,
+    )
+    # A short cylinder, whose signed distance field spreads its minimum resolution over a small box, fine at the band
+    cylinder = scene.add_entity(
+        morph=gs.morphs.Cylinder(
+            radius=cylinder_radius,
+            height=0.05,
+            pos=(0.0, 0.0, 0.5),
+            fixed=True,
+        ),
+        material=gs.materials.Rigid(
+            coup_friction=0.0,
+        ),
+    )
+    # A band around the fixed cylinder, wrapped at the radius where it touches it, and a free loop, both stretched
+    band_around, band_free = (
+        scene.add_entity(
+            morph=gs.morphs.ParameterizedRod(
+                type="circle",
+                n_vertices=n_verts,
+                radius=loop_radius,
+                axis="x",
+                pos=(x, 0.0, 0.5),
+                rest_length=rest_length,
+            ),
+            material=band_material,
+        )
+        for x, loop_radius, rest_length in (
+            (0.0, cylinder_radius + radius, rest_length_around),
+            (0.2, 0.03, rest_length_free),
+        )
+    )
+    # A half circle whose straight rest shape is half its initial length, bent at its shortened hinges from the start
+    rod_straight = scene.add_entity(
+        morph=gs.morphs.ParameterizedRod(
+            type="half_circle",
+            n_vertices=10,
+            radius=0.03,
+            axis="x",
+            pos=(0.4, 0.0, 0.5),
+            rest_state="straight",
+            rest_length=0.05,
+        ),
+        material=band_material,
+    )
+    # A rod without a rest length has its initial length as its rest length
+    rod_plain = scene.add_entity(
+        morph=gs.morphs.ParameterizedRod(
+            n_vertices=5,
+            interval=0.02,
+            pos=(0.5, 0.0, 0.5),
+        ),
+        material=band_material,
+    )
+    assert_allclose(rod_plain.rest_length, 0.08, tol=1e-16)
+    with pytest.raises(gs.GenesisException, match="inextensible"):
+        scene.add_entity(morph=gs.morphs.ParameterizedRod(rest_length=0.1), material=gs.materials.Rod.Base())
+    with pytest.raises(gs.GenesisException):
+        gs.morphs.ParameterizedRod(rest_length=0.0)
+    scene.build(n_envs=2)
+
+    # A band starts stretched by its initial length over its rest length, with the energy of that stretch alone: its
+    # rest shape is its initial circle, scaled
+    stiffness_area = stiffness * math.pi * radius**2
+    strain_around = band_around.get_total_length() / band_around.rest_length - 1.0
+    for rod in (band_around, band_free):
+        strain = rod.get_total_length() / rod.rest_length - 1.0
+        energy = rod.get_energy()
+        assert_allclose(energy[..., 0], 0.5 * stiffness_area * strain**2 * rod.rest_length, rtol=2e-15)
+        assert_allclose(energy[..., 1:], 0.0, atol=gs.EPS)
+    # The straight rest shape bends each hinge by its turning angle phi, at the rest length l of the hinge:
+    # B |kb|^2 / (2 l) with |kb| = 2 tan(phi / 2) and B = E pi r^4 / 4
+    verts_pos = rod_straight.get_verts_pos()
+    tangents = torch.nn.functional.normalize(verts_pos[..., 1:, :] - verts_pos[..., :-1, :], dim=-1)
+    cos_turning = (tangents[..., 1:, :] * tangents[..., :-1, :]).sum(dim=-1)
+    hinge_rest_length = rod_straight.rest_length / rod_straight.n_edges
+    bending_modulus = bending_stiffness * math.pi * radius**4 / 4.0
+    bending_energy = (2.0 * bending_modulus / hinge_rest_length * (1.0 - cos_turning) / (1.0 + cos_turning)).sum(dim=-1)
+    assert_allclose(rod_straight.get_energy()[..., 1], bending_energy, rtol=2e-15)
+    for _ in range(118):
+        scene.step()
+
+    # The free loop relaxes to its rest length. The band keeps the tension of its stretch around the cylinder, wrapped
+    # where it touches it: its vertices sink by the residual penetration of the contacts at most, and stand off by the
+    # clearance of the cylinder that the middles of their edges need at most
+    assert_allclose(band_free.get_total_length(), band_free.rest_length, tol=5e-9)
+    assert_allclose(band_free.get_verts_vel(), 0.0, tol=1e-7)
+    verts_pos = band_around.get_verts_pos()
+    verts_radius = torch.linalg.norm(verts_pos[..., :2] - cylinder.get_pos()[:, None, :2], dim=-1)
+    assert (verts_radius > cylinder_radius + radius - 1e-4).all()
+    assert (verts_radius < (cylinder_radius + radius) / math.cos(math.pi / n_verts)).all()
+    assert_allclose(band_around.get_total_length() / band_around.rest_length - 1.0, strain_around, tol=5e-3)
 
 
 @pytest.mark.required
@@ -1191,6 +1330,63 @@ def test_rod_contacts_keep_rods_apart(contact_margin, asset_tmp_path, show_viewe
     # algorithms, so identical environments stay bitwise identical
     states = torch.stack(states)
     assert_equal(states, states[:, :1].expand_as(states))
+
+    # A free rod pressed 1 mm into a fixed bar along its first edge, which reaches a second bar at zero penetration
+    # within 1e-9 m on either side, in two environments, without friction: the second contact enters the shares of the
+    # vertices of the edge by its penetration, so that the rod moves the same whether it touches the bar or not, where a
+    # count of the contacts moving each vertex would halve the share of the first contact as the second one arrives. It
+    # takes a scene of its own: the gravity of the scene above would sink the rod by 0.4 um into the second bar over the
+    # first substep, far past the gap, before any projection
+    radius, penetration, gap = 0.005, 1e-3, 1e-9
+    scene = gs.Scene(
+        sim_options=gs.options.SimOptions(
+            dt=1e-3,
+            substeps=1,
+            gravity=(0.0, 0.0, 0.0),
+        ),
+        rod_options=gs.options.RodOptions(
+            contact_margin=contact_margin,
+        ),
+        viewer_options=gs.options.ViewerOptions(
+            camera_pos=(0.1, -0.3, 0.4),
+            camera_lookat=(0.05, 0.0, 0.3),
+        ),
+        show_viewer=show_viewer,
+    )
+    material = gs.materials.Rod.Base(
+        segment_radius=radius,
+        static_friction=0.0,
+        kinetic_friction=0.0,
+    )
+    bars = [
+        scene.add_entity(
+            morph=gs.morphs.ParameterizedRod(
+                n_vertices=3,
+                interval=0.05,
+                axis="y",
+                pos=(x, -0.05, 0.3),
+                fixed=True,
+            ),
+            material=material,
+        )
+        for x in (0.03, 0.07)
+    ]
+    rod = scene.add_entity(
+        morph=gs.morphs.ParameterizedRod(
+            n_vertices=3,
+            interval=0.1,
+            pos=(0.0, 0.0, 0.3 + 2.0 * radius - penetration),
+        ),
+        material=material,
+    )
+    scene.build(n_envs=2)
+    bar_pos = bars[1].get_verts_pos().clone()
+    bar_pos[..., 2] = 0.3 - penetration + torch.tensor([-gap, gap], dtype=gs.tc_float, device=gs.device)[:, None]
+    bars[1].set_verts_pos(bar_pos)
+    scene.step()
+    rod_pos = rod.get_verts_pos()
+    assert (rod_pos[:, :2, 2] > 0.3 + 2.0 * radius - penetration + 1e-4).all()
+    assert_allclose(rod_pos[1], rod_pos[0], atol=1e-10)
 
 
 @pytest.mark.required

@@ -24,8 +24,12 @@ class Base(Material["RodEntity"]):
         tension over K pi r^2, r being its radius, which the projections of each substep resolve: it stays stable at any
         substep, but a stiff rod at a long substep needs more projections to reach its stiffness (see
         'RodOptions.n_pbd_iters') and acts softer otherwise. Zero lets an extensible rod stretch freely. On an
-        inextensible rod, the stiffness acts on the drift of length its projections leave, and a stiff value needs a
-        short substep to stay stable. Default is 0.
+        inextensible rod, the stiffness pulls back the drift of length its projections leave, through a force that stays
+        stable at any substep: its stiffness K pi r^2 / l is capped at m / (4 dt^2), with l the rest length of the edge,
+        m the lighter mass of its two vertices and dt the substep. A stiff light rod at a long substep thus pulls its
+        drift back more slowly than its K asks, and a shorter substep raises the cap. Past the cap, the motion does not
+        depend on K, whose gradient is zero, and the stretching energy of the rod (see 'RodEntity.get_energy') takes the
+        capped stiffness, so that it depends on the substep. Default is 0.
     stretching_damping : float, optional
         Stretching damping, the viscosity of an extensible rod in tension, in Pa s: the rod resists the rate of its
         strain with a stress of this value times that rate, on top of the stress K times its strain. It damps the
@@ -84,9 +88,10 @@ class Base(Material["RodEntity"]):
         with it. Default is 0.3.
     inextensible : bool, optional
         Whether the edges keep their rest length through a projection every substep, at the cost of a small drift of the
-        length the projection leaves. An inextensible rod held beyond its length, as a knot whose ends are pulled apart,
-        has no stretch to give and presses its contacts into each other instead, whereas an extensible rod takes the
-        load through the stretch its stiffness K sets. Default is True.
+        length the projection leaves, which the stiffness K pulls back up to its cap (see K). An inextensible rod held
+        beyond its length, as a knot whose ends are pulled apart, has no stretch to give and presses its contacts into
+        each other instead, whereas an extensible rod takes the load through the stretch its stiffness K sets. Default
+        is True.
     segment_mass : float, optional
         Mass of each vertex, in kg, whatever the length of its edges: the mass of the rod grows with its number of
         vertices. Default is 0.02.
