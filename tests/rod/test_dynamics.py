@@ -997,6 +997,8 @@ def test_rod_placed_compressed_bends_stably(show_viewer):
         ),
     )
     scene.build()
+    # The limit at the initial edges, four times lower than at the rest ones, decides the projections
+    assert scene.sim.rod_solver.rod_config.has_bending_projection
     pos_init = rod.get_verts_pos()
     # Integrated explicitly, the bending would throw the rod about a meter away within these steps
     for _ in range(100):

@@ -167,7 +167,10 @@ class RodEntity(Entity):
         """
         Set the position of some vertices.
 
-        The reference frames of the edges follow their new directions, so that the twist of the rod is kept.
+        The reference frames of the edges follow their new directions, so that the twist of the rod is kept. The scene
+        chose at build whether the bending is projected (see 'E' of the material), which holds while the edges stay
+        longer than about 0.75 times their rest or initial lengths, the shorter: positions compressing the rod further
+        can make its explicit bending unstable.
 
         Parameters
         ----------

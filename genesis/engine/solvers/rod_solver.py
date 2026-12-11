@@ -3347,7 +3347,9 @@ class RodSolver(GravityMixin, TimeBasedMixin, Solver):
 
         The reference frames of the edges of the vertices set follow their new tangents by parallel transport, so that
         the twist of the rods is preserved, and the other edges keep theirs. A vertex moved on a rigid geom sticks to
-        it where it lands, its friction forgetting where it stuck before.
+        it where it lands, its friction forgetting where it stuck before. The explicit bending chosen at build holds
+        while the edges stay longer than about 0.75 times their rest or initial lengths, the shorter (see 'E' of the
+        material): positions compressing a rod further can make it bend unstably.
 
         Parameters
         ----------

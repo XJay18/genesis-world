@@ -1751,15 +1751,16 @@ class RodMixin(Options):
         and a linear density weighs the rod at this length. A length shorter than the initial shape starts the rod
         stretched, pre-tensioned like a rubber band put around a bundle, with the tension that its material's stiffness
         K sets on its strain. A longer one starts it compressed. It needs an extensible material. The cost is the
-        substep. The bending limit of the material's E holds at the mass of the edges and the shorter of their rest and
-        initial lengths, so that shorter rest edges, or a rod placed compressed, lower it, past which the projections
-        resolve the bending of the scene (see 'E' of the material). A stretched rod springs back at the speed of sound
-        in it, c = sqrt(K pi r^2 / linear density), r being its radius. A frictionless rigid geom it is wrapped around
-        reliably holds it while c times the substep stays below half the rest length of its edges. A friction of 0.9
-        holds it up to about 1.5 rest edges per substep, and up to about 4 at strains below 1. Its edges cut no deeper
-        than r into what they wrap while the longest of them, at any time and as first placed, stays shorter than
-        sqrt(8 R r), R being the radius they wrap at. Beyond these bounds, the rod can slip through thin geoms. None
-        keeps the length of the initial shape. Defaults to None.
+        substep. The bending limit of the material's E scales as the mass of a vertex, times the square of the shorter
+        of its edges, each at the shorter of its rest and initial lengths, times the rest length of the hinge between
+        them, so that shorter rest edges, or a rod placed compressed, lower it, past which the projections resolve the
+        bending of the scene (see 'E' of the material). A stretched rod springs back at the speed of sound in it,
+        c = sqrt(K pi r^2 / linear density), r being its radius. A frictionless rigid geom it is wrapped around reliably
+        holds it while c times the substep stays below half the rest length of its edges. A friction of 0.9 holds it up
+        to about 1.5 rest edges per substep, and up to about 4 at strains below 1. Its edges cut no deeper than r into
+        what they wrap while the longest of them, at any time and as first placed, stays shorter than sqrt(8 R r), R
+        being the radius they wrap at. Beyond these bounds, the rod can slip through thin geoms. None keeps the length
+        of the initial shape. Defaults to None.
     fixed : bool or sequence of int, optional
         The vertices of the rod that keep their position, at zero velocity: True for every vertex, or the indices of
         some vertices, a negative index counting from the last vertex (`(0, 1)` clamps the position and the direction
