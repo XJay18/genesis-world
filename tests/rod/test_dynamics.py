@@ -2,8 +2,10 @@ import math
 import xml.etree.ElementTree as ET
 
 import numpy as np
-import pytest
 import torch
+
+import pytest
+from scipy.optimize import minimize
 
 import genesis as gs
 import genesis.utils.geom as gu
@@ -329,6 +331,67 @@ def test_stiff_extensible_rod_hangs_at_its_stretch_at_long_substeps(n_pbd_iters,
 
 
 @pytest.mark.required
+@pytest.mark.parametrize("n_pbd_iters", [100, 10])
+def test_stiff_cantilever_settles_at_its_bend_at_long_substeps(n_pbd_iters, show_viewer):
+    dt, gravity = 5e-3, -9.81
+    scene = gs.Scene(
+        sim_options=gs.options.SimOptions(
+            dt=dt,
+            substeps=1,
+            gravity=(0.0, 0.0, gravity),
+        ),
+        rod_options=gs.options.RodOptions(
+            damping=30.0,
+            n_pbd_iters=n_pbd_iters,
+        ),
+        viewer_options=gs.options.ViewerOptions(
+            camera_pos=(0.04, -0.2, 0.5),
+            camera_lookat=(0.04, 0.0, 0.48),
+        ),
+        show_viewer=show_viewer,
+    )
+    # A stiff cantilever clamped at its first edge, released straight. Its substep is twice the stability limit
+    # sqrt(m l^3 / (pi r^4 E)) = 2.3 ms of a bending force integrated explicitly.
+    n_verts, interval, mass, radius, stiffness = 8, 0.01, 1e-3, 0.005, 1e5
+    rod = scene.add_entity(
+        morph=gs.morphs.ParameterizedRod(
+            n_vertices=n_verts,
+            interval=interval,
+            pos=(0.0, 0.0, 0.5),
+            fixed=(0, 1),
+        ),
+        material=gs.materials.Rod.Base(
+            E=stiffness,
+            segment_mass=mass,
+            segment_radius=radius,
+        ),
+    )
+    scene.build()
+    # The damping, near the critical one of the slowest mode of the cantilever, which a stronger one slows as it slows
+    # the sag, brings its speed below the one checked within about 140 steps
+    for _ in range(150):
+        scene.step()
+
+    # The static bend minimizes the bending energy E pi r^4 / (8 l) |kb|^2 of each hinge, |kb| = 2 tan(phi / 2) for a
+    # turning angle phi between its edges, plus the weight of the vertices, over the angles of the free edges
+    def energy(edges_angle):
+        angles = np.concatenate(([0.0], edges_angle))
+        bending = stiffness * math.pi * radius**4 / (8.0 * interval) * (2.0 * np.tan(0.5 * np.diff(angles))) ** 2
+        return 1e6 * (bending.sum() - mass * gravity * interval * np.cumsum(np.sin(angles)).sum())
+
+    edges_angle = minimize(energy, np.zeros(n_verts - 2), method="BFGS").x
+    edges = interval * np.stack([np.cos(edges_angle), np.zeros(n_verts - 2), np.sin(edges_angle)], axis=-1)
+    pos_static = np.concatenate(
+        [tensor_to_array(rod.init_positions[:2]), tensor_to_array(rod.init_positions[1]) + np.cumsum(edges, axis=0)]
+    )
+    # The projections converge on the bend at 100 of them, up to the error of the multipliers of the bending, which each
+    # projection steps along the derivative of the curvature at its own positions. Ten leave the rod softer than its
+    # material
+    assert_allclose(rod.get_verts_pos(), pos_static, atol=1e-4 if n_pbd_iters == 100 else 2e-3)
+    assert_allclose(rod.get_verts_vel(), 0.0, atol=1e-5)
+
+
+@pytest.mark.required
 def test_elastic_energy_decays_with_damping(show_viewer):
     n_verts, interval, radius = 30, 0.01, 0.15
     scene = gs.Scene(
@@ -582,12 +645,17 @@ def test_bending_plasticity_at_yield(show_viewer):
 
 
 @pytest.mark.required
-def test_spinning_rod_keeps_angular_momentum(show_viewer):
+@pytest.mark.parametrize("is_projected", [False, True])
+def test_spinning_rod_keeps_angular_momentum(is_projected, asset_tmp_path, show_viewer):
     n_verts, interval, n_steps = 20, 0.02, 50
+    # The projected rod is curved at rest and steps at a substep of 5 ms, past the limit sqrt(m l^3 / (pi r^4 E)) =
+    # 2.3 ms of its explicit bending, which the projections resolve, at a twisting stiffness leaving the inertia of its
+    # edges physical at that substep (see 'twist_inertia' in the material)
+    dt, substeps = (1e-2, 2) if is_projected else (1e-3, 5)
     scene = gs.Scene(
         sim_options=gs.options.SimOptions(
-            dt=1e-3,
-            substeps=5,
+            dt=dt,
+            substeps=substeps,
             gravity=(0.0, 0.0, 0.0),
         ),
         viewer_options=gs.options.ViewerOptions(
@@ -596,21 +664,25 @@ def test_spinning_rod_keeps_angular_momentum(show_viewer):
         ),
         show_viewer=show_viewer,
     )
-    rod = scene.add_entity(
-        morph=gs.morphs.ParameterizedRod(
-            n_vertices=n_verts,
-            interval=interval,
-            pos=(0.0, 0.0, 0.5),
-        ),
-        material=gs.materials.Rod.Base(),
-    )
-    scene.build()
-    # The rod is bent into a helix keeping its rest edge lengths, its edges twisted, and spun about an axis oblique to it
-    angle_step, pitch = 0.05, 0.02
+    # A helix keeping the rest edge lengths, its edges twisted, spun about an axis oblique to it. The explicit rod is
+    # straight at rest and bent into it, the projected one built as it, curved enough that its edges have to turn with
+    # it for its bending to keep the angular momentum
+    angle_step, pitch = (0.5 if is_projected else 0.05), 0.02
     helix_radius = math.sqrt(interval**2 - (pitch * angle_step) ** 2) / (2.0 * math.sin(0.5 * angle_step))
     angles = angle_step * np.arange(n_verts)
     pos = np.stack([helix_radius * np.cos(angles), helix_radius * np.sin(angles), 0.5 + pitch * angles], axis=-1)
     pos -= pos.mean(axis=0) - (0.0, 0.0, 0.5)
+    if is_projected:
+        file = str(asset_tmp_path / "rod_spinning_helix.npy")
+        np.save(file, pos - pos.mean(axis=0))
+        morph = gs.morphs.Rod(file=file, pos=(0.0, 0.0, 0.5))
+    else:
+        morph = gs.morphs.ParameterizedRod(n_vertices=n_verts, interval=interval, pos=(0.0, 0.0, 0.5))
+    rod = scene.add_entity(
+        morph=morph,
+        material=gs.materials.Rod.Base(G=1e4) if is_projected else gs.materials.Rod.Base(),
+    )
+    scene.build()
     rod.set_position(pos)
     rod.set_edges_theta(0.5 * np.sin(np.linspace(0.0, 3.0, n_verts - 1)))
     spin_axis = np.array([0.3, 0.5, 1.0]) / np.linalg.norm([0.3, 0.5, 1.0])
@@ -626,8 +698,9 @@ def test_spinning_rod_keeps_angular_momentum(show_viewer):
         scene.step()
         angular_momentum_errors.append(np.linalg.norm(angular_momentum() - angular_momentum_init))
     # The spin of the edges about their tangents takes little angular momentum at their physical inertia, and the
-    # projections of the edge lengths lose a little at each substep
-    assert max(angular_momentum_errors) < 2e-3 * np.linalg.norm(angular_momentum_init)
+    # projections of the edge lengths lose a little at each substep, the more so the longer the substep: 5 % over
+    # these 0.5 s at 5 ms, as much as the explicit bending of a softer rod loses at that substep
+    assert max(angular_momentum_errors) < (1e-1 if is_projected else 2e-3) * np.linalg.norm(angular_momentum_init)
 
 
 @pytest.mark.required
@@ -886,6 +959,56 @@ def test_rest_length_pretensions_rod(show_viewer):
 
 
 @pytest.mark.required
+@pytest.mark.parametrize("precision", ["64"])
+def test_rod_placed_compressed_bends_stably(show_viewer):
+    scene = gs.Scene(
+        sim_options=gs.options.SimOptions(
+            dt=1e-3,
+            substeps=1,
+            gravity=(0.0, 0.0, 0.0),
+        ),
+        viewer_options=gs.options.ViewerOptions(
+            camera_pos=(0.3, 0.0, 0.6),
+            camera_lookat=(0.0, 0.0, 0.5),
+        ),
+        show_viewer=show_viewer,
+    )
+    # A half circle placed at half its rest length, its rest shape the same half circle twice as large, which bends
+    # alike: it starts at rest. Its bending stiffness lies between the explicit limits of its rest edges and of its
+    # initial ones, four times lower, which its explicit force, dividing by the current lengths of the edges, follows
+    n_verts, radius = 20, 0.05
+    init_length = (n_verts - 1) * 2.0 * radius * math.sin(0.5 * math.pi / (n_verts - 1))
+    rod = scene.add_entity(
+        morph=gs.morphs.ParameterizedRod(
+            type="half_circle",
+            n_vertices=n_verts,
+            radius=radius,
+            axis="x",
+            pos=(0.0, 0.0, 0.5),
+            rest_length=2.0 * init_length,
+        ),
+        material=gs.materials.Rod.Base(
+            K=0.0,
+            E=2e7,
+            G=0.0,
+            inextensible=False,
+            linear_density=0.05,
+            segment_radius=0.002,
+        ),
+    )
+    scene.build()
+    # The limit at the initial edges, four times lower than at the rest ones, decides the projections
+    assert scene.sim.rod_solver.rod_config.has_bending_projection
+    pos_init = rod.get_verts_pos()
+    # Integrated explicitly, the bending would throw the rod about a meter away within these steps
+    for _ in range(100):
+        scene.step()
+
+    assert_allclose(rod.get_verts_pos(), pos_init, atol=1e-10)
+    assert_allclose(rod.get_verts_vel(), 0.0, atol=1e-10)
+
+
+@pytest.mark.required
 @pytest.mark.debug(True)
 @pytest.mark.parametrize("backend", [gs.cpu])
 def test_vertex_constraints_reset_with_state(show_viewer):
@@ -946,13 +1069,15 @@ def test_vertex_constraints_reset_with_state(show_viewer):
                 fixed=is_fixed,
             ),
             material=gs.materials.Rod.Base(
+                E=stiffness,
                 segment_radius=0.005,
             ),
         )
-        for n_verts, pos, is_fixed in (
-            (20, (0.0, 0.3, 0.3), (0, 1)),
-            (20, (0.36, 0.0, 0.2), False),
-            (3, (0.0, -0.3, 0.3), True),
+        # The fixed rod is too stiff for its explicit bending to be stable at the substep once a vertex is free
+        for n_verts, pos, is_fixed, stiffness in (
+            (20, (0.0, 0.3, 0.3), (0, 1), 1e6),
+            (20, (0.36, 0.0, 0.2), False, 1e6),
+            (3, (0.0, -0.3, 0.3), True, 1e9),
         )
     ]
     # A rope lying across the middle of the fixed rod
@@ -1004,6 +1129,20 @@ def test_vertex_constraints_reset_with_state(show_viewer):
         rods[0].set_twisting_stiffness(-1.0, envs_idx=1)
     with pytest.raises(gs.GenesisException, match="non-negative"):
         rods[0].set_stretching_damping(-1.0)
+    # The scene bends explicitly, which no stiffness nor vertex set free may make unstable, a refused call leaving the
+    # rods as they were
+    with pytest.raises(gs.GenesisException, match="bending stiffness makes the explicit bending"):
+        rods[0].set_bending_stiffness(1e9, envs_idx=1)
+    assert_equal(rods[0].get_verts_kinematic(), is_kinematic[0])
+    with pytest.raises(gs.GenesisException, match="Freeing these vertices"):
+        rods[2].set_verts_fixed(False, 1, envs_idx=1)
+    assert_equal(rods[2].get_verts_kinematic(), is_kinematic[2])
+    # A vertex both fixed and constrained stays kinematic while either holds it
+    rods[2].set_vertex_constraints(1, envs_idx=1)
+    rods[2].set_verts_fixed(False, 1, envs_idx=1)
+    with pytest.raises(gs.GenesisException, match="Freeing these vertices"):
+        rods[2].remove_vertex_constraints(1, envs_idx=1)
+    assert_equal(rods[2].get_verts_kinematic(), is_kinematic[2])
     for _ in range(20):
         scene.step()
     pos_env_0 = [rod.get_verts_pos()[0] for rod in rods]

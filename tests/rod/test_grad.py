@@ -385,6 +385,125 @@ def test_rod_substep_velocity_grad_matches_fd(backend, show_viewer):
 
 
 @pytest.mark.required
+@pytest.mark.parametrize("is_loop", [False, True])
+@pytest.mark.parametrize("backend", [gs.cpu, gs.gpu])
+def test_projected_bending_grad_matches_fd(is_loop, backend, show_viewer):
+    n_verts, n_steps = 10, 10
+    # The substep is twice the stability limit sqrt(m l^3 / (pi r^4 E)) = 2.3 ms of the explicit bending of this rod,
+    # whose bending the projections resolve
+    scene = gs.Scene(
+        sim_options=gs.options.SimOptions(
+            dt=5e-3,
+            substeps=1,
+            requires_grad=True,
+        ),
+        rod_options=gs.options.RodOptions(
+            damping=10.0,
+            angular_damping=5.0,
+        ),
+        viewer_options=gs.options.ViewerOptions(
+            camera_pos=(0.2, -0.3, 0.6),
+            camera_lookat=(0.05, 0.0, 0.5),
+        ),
+        show_viewer=show_viewer,
+    )
+    # A cantilever straight at rest, or a loop curved at rest, whose last hinge takes a fourth color in the projection
+    # of the bending
+    if is_loop:
+        morph = gs.morphs.ParameterizedRod(
+            type="circle",
+            n_vertices=n_verts,
+            radius=0.005 / np.sin(np.pi / n_verts),
+            pos=(0.0, 0.0, 0.5),
+        )
+    else:
+        morph = gs.morphs.ParameterizedRod(
+            n_vertices=n_verts,
+            interval=0.01,
+            pos=(0.0, 0.0, 0.5),
+        )
+    rod = scene.add_entity(
+        morph=morph,
+        material=gs.materials.Rod.Base(
+            E=1e5,
+            G=1e4,
+            segment_mass=1e-3,
+            segment_radius=0.005,
+        ),
+    )
+    scene.build()
+
+    # The cantilever is held at its first edge, released from an arc bending it up by a quarter turn, the loop released
+    # from its rest shape dented at random
+    rng = np.random.default_rng(0)
+    if is_loop:
+        pos = tensor_to_array(rod.get_verts_pos()) + 2e-3 * rng.standard_normal((n_verts, 3))
+    else:
+        radius = (n_verts - 1) * 0.01 / (0.5 * np.pi)
+        angles = 0.01 / radius * np.arange(n_verts)
+        pos = np.stack([radius * np.sin(angles), np.zeros(n_verts), 0.5 + radius * (1.0 - np.cos(angles))], -1)
+    n_edges = rod.n_edges
+    weights = torch.tensor(rng.standard_normal((n_verts, 3)), dtype=gs.tc_float, device=gs.device)
+    inputs = dict(
+        pos=torch.tensor(pos, dtype=gs.tc_float, device=gs.device),
+        vel=torch.tensor(0.1 * rng.standard_normal((n_verts, 3)), dtype=gs.tc_float, device=gs.device),
+        theta=torch.tensor(0.3 * rng.standard_normal(n_edges), dtype=gs.tc_float, device=gs.device),
+        E=torch.tensor(1e5, dtype=gs.tc_float, device=gs.device),
+        G=torch.tensor(1e4, dtype=gs.tc_float, device=gs.device),
+    )
+
+    def rollout(pos, vel, theta, E, G):
+        scene.reset()
+        if not is_loop:
+            rod.set_verts_fixed(True, [0, 1])
+        rod.set_position(pos)
+        rod.set_velocity(vel)
+        rod.set_edges_theta(theta)
+        rod.set_bending_stiffness(E)
+        rod.set_twisting_stiffness(G)
+        for _ in range(n_steps):
+            scene.step()
+        return (rod.get_verts_pos() * weights).sum() + (rod.get_edges_theta() ** 2).sum()
+
+    inputs_ad = {name: value.clone().requires_grad_() for name, value in inputs.items()}
+    rollout(**inputs_ad).backward()
+
+    # Directional derivatives along a random direction, with the step and the tolerance their measured floors
+    # |ad - fd| / (1 + |fd|) set. The twist angles of the edges follow the bending in the projections at an inertia
+    # raised in proportion to the twisting stiffness, whose inverse curves the rollout of the cantilever along it, and
+    # calls for a shorter step. The derivatives check how the twist angles enter the projections, and the angular
+    # momentum a spinning rod curved at rest keeps checks the way they turn
+    if is_loop:
+        steps_and_tols = {
+            "pos": (9e-8, 1e-8),
+            "vel": (3e-5, 1e-9),
+            "theta": (9e-5, 2e-9),
+            "E": (9e-5, 5e-10),
+            "G": (3e-3, 1e-10),
+        }
+    else:
+        steps_and_tols = {
+            "pos": (3e-8, 2e-9),
+            "vel": (3e-5, 1e-10),
+            "theta": (3e-4, 1e-10),
+            "E": (3e-5, 1e-10),
+            "G": (9e-6, 1e-10),
+        }
+    for name, value in inputs.items():
+        # The stiffnesses move in proportion to their value, the derivatives being taken per relative change
+        direction = torch.tensor(rng.standard_normal(value.shape), dtype=gs.tc_float, device=gs.device)
+        if name in ("E", "G"):
+            direction = direction * value
+        step, tol = steps_and_tols[name]
+        with torch.no_grad():
+            loss_plus = rollout(**{**inputs, name: value + step * direction})
+            loss_minus = rollout(**{**inputs, name: value - step * direction})
+        grad_fd = (loss_plus - loss_minus) / (2.0 * step)
+        grad_ad = (inputs_ad[name].grad * direction).sum()
+        assert abs(grad_ad - grad_fd) <= tol * (1.0 + abs(grad_fd)), name
+
+
+@pytest.mark.required
 @pytest.mark.parametrize("backend", [gs.cpu, gs.gpu])
 def test_rod_contact_outside_candidates_grad_matches_fd(backend, show_viewer):
     n_verts_b, n_verts_a, dent, n_steps = 21, 11, 0.005, 3
