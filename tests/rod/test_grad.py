@@ -448,10 +448,10 @@ def test_projected_bending_grad_matches_fd(is_loop, backend, show_viewer):
     # momentum a spinning rod curved at rest keeps checks the way they turn
     if is_loop:
         steps_and_tols = {
-            "pos": (9e-8, 5e-8),
-            "vel": (3e-5, 2e-9),
+            "pos": (9e-8, 1e-8),
+            "vel": (3e-5, 1e-9),
             "theta": (9e-5, 2e-9),
-            "E": (9e-5, 1e-9),
+            "E": (9e-5, 5e-10),
             "G": (3e-3, 1e-10),
         }
     else:
@@ -460,7 +460,7 @@ def test_projected_bending_grad_matches_fd(is_loop, backend, show_viewer):
             "vel": (3e-5, 1e-10),
             "theta": (3e-4, 1e-10),
             "E": (3e-5, 1e-10),
-            "G": (9e-6, 2e-10),
+            "G": (9e-6, 1e-10),
         }
     for name, value in inputs.items():
         # The stiffnesses move in proportion to their value, the derivatives being taken per relative change
