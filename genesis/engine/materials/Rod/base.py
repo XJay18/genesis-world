@@ -41,17 +41,19 @@ class Base(Material["RodEntity"]):
     E : float, optional
         Bending stiffness, the Young's modulus of the rod in bending, in Pa. Zero disables bending. A force integrated
         explicitly bends the rod while E < m l^3 / (pi r^4 dt^2) about, with m the mass of a vertex, l the length of its
-        edges, r the radius of the rod and dt the substep. Where a rod of the scene is stiffer than 0.56 times that
-        value, three quarters of the substep it allows, the projections of each substep resolve the bending of every rod
-        of the scene instead, as a compliant constraint before the stretching that turns the edges with the rods. Their
-        bending is then stable at any substep, their twisting keeping its own limit (see 'G'). The rods settle at their
-        bend, but a few projections leave them softer than their material and stretch an inextensible rod, the more so
-        the longer the substep: more projections or a shorter substep bring them closer (see 'n_pbd_iters'). The
-        projections also damp the bending motion, which rings less than at a short substep, and a scene projecting the
-        bending compiles longer and steps slower. The scene chooses at build from the stiffness of its materials and the
-        vertices its morphs fix, so that a stiffer material, or a vertex freed, that the explicit bending would not
-        integrate stably afterwards raises an error. At a given linear density, halving the edges takes a substep four
-        times shorter to keep the bending explicit. Default is 1e6.
+        edges, r the radius of the rod and dt the substep. The edges are taken at their rest length, scaled by the
+        'rest_length' of the morph where it is set, or at their initial length where shorter, as for a rod placed
+        compressed, whose explicit force divides by its current lengths. Where a rod of the scene is stiffer than 0.56
+        times that value, three quarters of the substep it allows, the projections of each substep resolve the bending
+        of every rod of the scene instead, as a compliant constraint before the stretching that turns the edges with the
+        rods. Their bending is then stable at any substep, their twisting keeping its own limit (see 'G'). The rods
+        settle at their bend, but a few projections leave them softer than their material and stretch an inextensible
+        rod, the more so the longer the substep: more projections or a shorter substep bring them closer (see
+        'n_pbd_iters'). The projections also damp the bending motion, which rings less than at a short substep, and a
+        scene projecting the bending compiles longer and steps slower. The scene chooses at build from the stiffness of
+        its materials and the vertices its morphs fix, so that a stiffer material, or a vertex freed, that the explicit
+        bending would not integrate stably afterwards raises an error. At a given linear density, halving the edges
+        takes a substep four times shorter to keep the bending explicit. Default is 1e6.
     G : float, optional
         Twisting stiffness, the shear modulus of the rod, in Pa, about the twist the rod is built with: an open rod is
         at rest untwisted, a loop at the twist its shape imposes on it, so that every rod starts at rest. Zero disables

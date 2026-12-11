@@ -780,7 +780,8 @@ def func_last_projection_correction(
 ) -> qd.types.vector(3):
     """Return the correction of the position of a vertex the last projection of the rods computed and left to apply:
     the one of the rod-rod contacts, summed over the contacts moving the vertex, where pairs of edges are tested, the
-    one of the stretching otherwise.
+    one of the stretching otherwise, plus those of the bending before it where the projections resolve the bending
+    (see func_stretching_and_bending_correction).
 
     The projections of a substep chain their kernels, each applying the correction of the previous one before computing
     its own (see 'kernel_project_rod_stretching'). With `is_deterministic` (see RodConfig), the contacts left their
@@ -2058,7 +2059,9 @@ def func_project_rod_edge_pair(
 def func_project_rod_contacts(
     i_iter: qd.template(), rod_state: RodState, rod_info: RodInfo, rod_config: qd.template(), errno: qd.Tensor
 ):
-    """Apply the corrections of the stretching constraints, then compute those of the rod-rod contacts.
+    """Apply the corrections of the stretching constraints, and of the bending constraints before them where the
+    projections resolve the bending (see func_stretching_and_bending_correction), then compute those of the rod-rod
+    contacts.
 
     `i_iter` is the index of the projection in the substep, the argument of the kernel passed by reference: a copy of a
     runtime value at the top level of a kernel is a statement outside of its loops, which autodiff refuses.
@@ -2897,17 +2900,26 @@ class RodSolver(GravityMixin, TimeBasedMixin, Solver):
 
         The explicit bending of a hinge is stable while E < m l^3 / (pi r^4 dt^2) about (see the material), m being
         the mass of its lightest vertex not fixed, l the length of its edges, r the radius of the rod and dt the
-        substep. The limit takes the shorter of its two edges twice and the rest length of the hinge once, at 0.75
-        times that substep, which keeps it below the measured limits, a twisting stiffness lowering them by adding its
-        own forces on the vertices.
+        substep. The limit takes the shorter of its two edges twice, each at the shorter of its rest and initial
+        lengths, and the rest length of the hinge once, at 0.75 times that substep, which keeps it below the measured
+        limits, a twisting stiffness lowering them by adding its own forces on the vertices.
         """
         hinges_verts_idx, hinges_edges_idx = rods_model.hinges_verts_idx, rods_model.hinges_edges_idx
-        hinges_edges_length = rods_model.edges_rest_length[hinges_edges_idx]
+        # The force divides the stiffness by the rest length of the hinge, and its derivatives by the current lengths
+        # of the edges, which a rod placed shorter than its rest length (see 'rest_length' of the morph) starts at and
+        # lengthens from. The edges are taken at the shorter of their rest and initial lengths: a rod placed at its
+        # rest length, or stretched beyond it, takes its rest lengths
+        edges_init_length = np.linalg.norm(
+            rods_model.verts_pos[rods_model.edges_verts_idx[:, 1]]
+            - rods_model.verts_pos[rods_model.edges_verts_idx[:, 0]],
+            axis=-1,
+        )
+        hinges_edges_length = np.minimum(rods_model.edges_rest_length, edges_init_length)[hinges_edges_idx]
         hinges_radius = rods_model.verts_radius[hinges_verts_idx[:, 1]]
         hinges_bending_limit_scale = (
             0.5625
             * hinges_edges_length.min(axis=-1) ** 2
-            * hinges_edges_length.mean(axis=-1)
+            * rods_model.hinges_rest_length
             / (math.pi * hinges_radius**4 * self._substep_dt**2)
         )
         self._verts_mass = torch.as_tensor(rods_model.verts_mass, dtype=gs.tc_float, device=gs.device)

@@ -959,6 +959,54 @@ def test_rest_length_pretensions_rod(show_viewer):
 
 
 @pytest.mark.required
+@pytest.mark.parametrize("precision", ["64"])
+def test_rod_placed_compressed_bends_stably(show_viewer):
+    scene = gs.Scene(
+        sim_options=gs.options.SimOptions(
+            dt=1e-3,
+            substeps=1,
+            gravity=(0.0, 0.0, 0.0),
+        ),
+        viewer_options=gs.options.ViewerOptions(
+            camera_pos=(0.3, 0.0, 0.6),
+            camera_lookat=(0.0, 0.0, 0.5),
+        ),
+        show_viewer=show_viewer,
+    )
+    # A half circle placed at half its rest length, its rest shape the same half circle twice as large, which bends
+    # alike: it starts at rest. Its bending stiffness lies between the explicit limits of its rest edges and of its
+    # initial ones, four times lower, which its explicit force, dividing by the current lengths of the edges, follows
+    n_verts, radius = 20, 0.05
+    init_length = (n_verts - 1) * 2.0 * radius * math.sin(0.5 * math.pi / (n_verts - 1))
+    rod = scene.add_entity(
+        morph=gs.morphs.ParameterizedRod(
+            type="half_circle",
+            n_vertices=n_verts,
+            radius=radius,
+            axis="x",
+            pos=(0.0, 0.0, 0.5),
+            rest_length=2.0 * init_length,
+        ),
+        material=gs.materials.Rod.Base(
+            K=0.0,
+            E=2e7,
+            G=0.0,
+            inextensible=False,
+            linear_density=0.05,
+            segment_radius=0.002,
+        ),
+    )
+    scene.build()
+    pos_init = rod.get_verts_pos()
+    # Integrated explicitly, the bending would throw the rod about a meter away within these steps
+    for _ in range(100):
+        scene.step()
+
+    assert_allclose(rod.get_verts_pos(), pos_init, atol=1e-10)
+    assert_allclose(rod.get_verts_vel(), 0.0, atol=1e-10)
+
+
+@pytest.mark.required
 @pytest.mark.debug(True)
 @pytest.mark.parametrize("backend", [gs.cpu])
 def test_vertex_constraints_reset_with_state(show_viewer):
