@@ -1019,8 +1019,14 @@ def func_compute_rod_forces(rod_state: RodState, rod_info: RodInfo):
         rod_state.hinges.kb[i_h, i_b] = kb
         rod_state.hinges.twist[i_h, i_b] = twist
 
-        # Twisting, through the twist of the hinge away from its rest twist
-        twist_elastic = twist - rod_info.hinges.rest_twist[i_h]
+        # Twisting, through the twist of the hinge away from its rest twist, taken in [-pi, pi]. The reference twist is a
+        # signed angle in (-pi, pi], and the holonomy of the transported reference frames drifts it across +-pi on a rod
+        # kept moving, which would otherwise make the twist jump by 2 pi and load the hinge with a full turn. The wrap
+        # by the arctangent of its sine and cosine has a unit derivative, so that the gradient stays that of the twist,
+        # and applies past half a turn alone, which leaves every smaller twist exactly as it is.
+        twist_offset = twist - rod_info.hinges.rest_twist[i_h]
+        twist_wrapped = qd.atan2(qd.sin(twist_offset), qd.cos(twist_offset))
+        twist_elastic = qd.select(qd.abs(twist_offset) > math.pi, twist_wrapped, twist_offset)
         twisting_modulus = rod_state.rods.twisting_stiffness[i_r, i_b] * area * radius * radius / 2.0
         twisting_scale = twisting_modulus * twist_elastic / rest_length
         twisting_energy = 0.5 * twisting_modulus * twist_elastic * twist_elastic / rest_length

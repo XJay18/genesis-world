@@ -98,6 +98,8 @@ def test_morphs_fall_freely_at_rest_shape(precision, height, tol_pos, tol_vel, a
     pos_init = [rod.get_verts_pos() for rod in rods]
     for rod in rods:
         assert_allclose(rod.get_energy(), 0.0, tol=gs.EPS)
+    # A frame turned by whole turns about its edge is the same frame, which leaves the helix at its rest shape
+    rods[3].set_edges_theta(2.0 * np.pi * (np.arange(rods[3].n_edges) % 3))
 
     # Every rod starts at its rest shape, so only the damped gravity acts and every vertex follows the same fall
     n_steps = 20

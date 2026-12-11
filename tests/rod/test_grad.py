@@ -19,6 +19,7 @@ pytestmark = [pytest.mark.precision("64")]
     [
         ("constrained", 1),
         ("damped", 1),
+        ("turned", 1),
         ("inextensible", 1),
         ("inextensible_stiff", 1),
         ("inextensible_near_cap", 1),
@@ -185,6 +186,10 @@ def test_initial_state_and_stiffness_grad_matches_fd(case, backend, two_pad_grip
     )
     if case == "damped":
         inputs["D"] = torch.tensor(1e4, dtype=gs.tc_float, device=gs.device)
+    if case == "turned":
+        # Frames turned by whole turns about their edges, which put the differences of the angles of neighbouring edges
+        # past half a turn while leaving the frames as they are
+        inputs["theta"] += 2.0 * np.pi * (torch.arange(n_verts - 1, device=gs.device) % 3)
     if case in ("contact", "contact_broadphase", "contact_stale"):
         inputs["vel"][:, 2] -= 0.5
     if case == "contact_rest":
