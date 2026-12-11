@@ -281,7 +281,7 @@ def test_stiff_extensible_rod_hangs_at_its_stretch_at_long_substeps(n_pbd_iters,
             gravity=(0.0, 0.0, gravity),
         ),
         # The projections of a substep converge on the stretch of the rod at 100 of them, and the damping settles it. A
-        # single one, an odd count, leaves the rod several times softer than its material and settles it more slowly
+        # single one leaves the rod several times softer than its material and settles it more slowly
         rod_options=gs.options.RodOptions(
             damping=300.0,
             n_pbd_iters=n_pbd_iters,

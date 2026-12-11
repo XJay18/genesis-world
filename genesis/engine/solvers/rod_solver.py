@@ -549,9 +549,9 @@ class RodData(Data):
                     substep_dt=solver._substep_dt,
                     # A projection of the stretching moves each vertex by the full corrections of both its edges, which
                     # overshoots the mode of the stretch alternating along a rod and reverses it. An odd count of them
-                    # leaves that mode reversed at the end of a substep and the next substep amplifies it, and an even
-                    # count returns it as it was, a mode that nothing damps and that a moving constrained vertex feeds
-                    # until an edge collapses. Either is past the stability of the rods wherever the projections leave
+                    # leaves that mode reversed at the end of a substep and an even count returns it as it was, a mode
+                    # that nothing damps either way, which the forces on the rod (a moving constrained vertex) grow
+                    # until an edge collapses. This is past the stability of the rods wherever the projections leave
                     # much of the mode (an inextensible rod, a stiff extensible one at a long substep). The first
                     # projection of every substep takes the factor 2, which contracts every mode without reversing it
                     # (see RodInfo).
@@ -2706,7 +2706,8 @@ class RodSolver(GravityMixin, TimeBasedMixin, Solver):
     @gs.assert_built
     @mutates(StateChange.GEOMETRY)
     def set_edges_theta(self, theta, edges_idx=None, envs_idx=None):
-        """Set the twist angle of the material frame of some edges about their tangent, in radians."""
+        """Set the twist angle of the material frame of some edges about their tangent, in radians (see
+        'RodEntity.set_edges_theta' for the twist it sets)."""
         theta, edges_idx, envs_idx = self._sanitize_io_variables(
             theta, edges_idx, self.n_edges, "edges_idx", envs_idx, batched_idx=True
         )
