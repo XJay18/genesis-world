@@ -1109,9 +1109,10 @@ def test_squeezed_neighbour_cover_grad_matches_fd(mode, backend, two_pad_gripper
     rollout(**inputs_ad).backward()
 
     # Directional derivatives along a random direction, each with the step and the tolerance (relative to the finite
-    # difference) its measured floor sets, which for 'vel' is the rounding noise of the loss over twice the step
+    # difference) its measured floor sets, which for 'vel' is the rounding noise of the loss over twice the step. A
+    # contact of the rollout switches within a few multiples of that step of the velocity, which bounds it.
     rng = np.random.default_rng(1)
-    steps_and_tols = {"vel": (3e-5, 2e-8), "push": (1e-3, 1e-9)}
+    steps_and_tols = {"vel": (3e-6, 5e-7), "push": (1e-3, 1e-9)}
     for name, value in inputs.items():
         direction = torch.tensor(rng.standard_normal(value.shape), dtype=gs.tc_float, device=gs.device)
         eps, tol = steps_and_tols[name]

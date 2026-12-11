@@ -681,24 +681,48 @@ def test_inextensible_edge_lengths_and_checkpoint(n_pbd_iters, show_viewer):
             segment_radius=0.005,
         ),
     )
+    # A rod hanging from its top vertex, its bottom one pulled down by a constraint, which stretches it between two
+    # vertices that the projections leave in place
+    rod_pulled = scene.add_entity(
+        morph=gs.morphs.ParameterizedRod(
+            n_vertices=n_verts,
+            interval=interval,
+            axis="z",
+            pos=(0.0, 1.0, 0.0),
+            fixed=(-1,),
+        ),
+        material=gs.materials.Rod.Base(
+            K=0.0,
+            E=1e5,
+            G=1e4,
+            segment_radius=0.005,
+        ),
+    )
     scene.build(n_envs=8)
     rod.set_verts_fixed(True, [0, 1])
     rod_stiff.set_verts_fixed(True, [0, 1])
+    pulled_target = rod_pulled.get_verts_pos()[0, 0]
+    pull_step = torch.tensor((0.0, 0.0, -6e-5), dtype=gs.tc_float, device=gs.device)
 
-    length_errors = []
-    for _ in range(150):
+    length_errors, pulled_length_jumps = [], []
+    for i_step in range(150):
+        rod_pulled.set_vertex_constraints(0, target_poss=pulled_target + (i_step + 1) * pull_step)
         scene.step()
         pos = torch.stack([rod.get_verts_pos(), rod_stiff.get_verts_pos()])
         length_errors.append((torch.linalg.norm(pos.diff(dim=2), dim=-1) / interval - 1.0).abs().max())
+        pulled_lengths = torch.linalg.norm(rod_pulled.get_verts_pos().diff(dim=-2), dim=-1)
+        pulled_length_jumps.append(pulled_lengths.diff().abs().max())
     # The rods swing down from their fixed ends
     assert (pos[:, :, -1, 2] < 0.5 - 0.05).all()
     # Each of the k projections of a substep h passes half of the length error of an edge on to its neighbours, which
     # leaves an edge pulling vertices of mass m with a tension T stretched by 2 h^2 T / (k m l) on average with its
-    # neighbour, and every other edge by twice that for an even k. Swinging down, the rod pulls its clamp with less
-    # than the weight of its free vertices, which bounds the strain by 4 h^2 (n_verts - 2) g / (k l), 7.5e-4 at the
-    # default 10 projections. The first projection of an odd k corrects half of the length errors, which counts as half
-    # a projection and leaves neighbouring edges stretched alike: 2 h^2 (n_verts - 2) g / ((k - 1/2) l), 4.4e-4 at 9.
-    assert max(length_errors) < (1e-3 if n_pbd_iters % 2 == 0 else 5e-4)
+    # neighbour. The first projection corrects half of the length errors, which counts as half a projection and leaves
+    # neighbouring edges stretched alike. Swinging down, the rod pulls its clamp with less than the weight of its free
+    # vertices, which bounds the strain by 2 h^2 (n_verts - 2) g / ((k - 1/2) l), 4.0e-4 at 10 and 4.4e-4 at 9.
+    assert max(length_errors) < 5e-4
+    # The pulled rod stretches its neighbouring edges alike, the projections leaving no mode of the stretch alternating
+    # along it, which its constrained vertex would feed at every step until an edge collapses
+    assert max(pulled_length_jumps) < 2e-2 * interval
     # Every projection is gathered per vertex in a fixed order, so identical environments stay bitwise identical
     assert_equal(pos, pos[:, :1].expand_as(pos))
 

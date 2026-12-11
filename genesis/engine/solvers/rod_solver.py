@@ -155,8 +155,8 @@ class RodInfo(Data):
     edge_pairs_idx: qd.Tensor = field((int, 2), shape=(ROD_EDGE_PAIRS,), kind=DataKind.CONSTANT, labels=ROD_ALL_PAIRS)
     gravity: qd.Tensor = field((float, 3), shape=(ENVS,), kind=DataKind.INFO)
     substep_dt: qd.Tensor = field(float, shape=(), kind=DataKind.CONSTANT)
-    # The factor of the inverse masses 'w' in the denominator of the first projection of the stretching of a substep, 1
-    # or 2 (see RodData and 'func_gather_stretching'). At 2 it shrinks the steps of the edges by ((1 + g) w + a) /
+    # The factor of the inverse masses 'w' in the denominator of the first projection of the stretching of a substep (see
+    # RodData and 'func_gather_stretching'). At 2 it shrinks the steps of the edges by ((1 + g) w + a) /
     # (2 (1 + g) w + a), to half at zero compliance where each vertex averages the corrections of its two edges, and the
     # projection contracts every mode of the stretch along a rod without reversing it, whatever the masses
     first_stretching_inv_mass_scale: qd.Tensor = field(float, shape=(), kind=DataKind.CONSTANT)
@@ -549,12 +549,13 @@ class RodData(Data):
                     substep_dt=solver._substep_dt,
                     # A projection of the stretching moves each vertex by the full corrections of both its edges, which
                     # overshoots the mode of the stretch alternating along a rod and reverses it. An odd count of them
-                    # leaves that mode reversed at the end of a substep and the next substep amplifies it, past the
-                    # stability of the rods wherever the projections leave much of it (an inextensible rod, a stiff
-                    # extensible one at a long substep). The first projection of an odd count takes the factor 2, which
-                    # reverses no mode (see RodInfo), and leaves an even count of plain ones, so that no mode ends a
-                    # substep reversed.
-                    first_stretching_inv_mass_scale=2.0 if solver._n_pbd_iters % 2 == 1 else 1.0,
+                    # leaves that mode reversed at the end of a substep and the next substep amplifies it, and an even
+                    # count returns it as it was, a mode that nothing damps and that a moving constrained vertex feeds
+                    # until an edge collapses. Either is past the stability of the rods wherever the projections leave
+                    # much of the mode (an inextensible rod, a stiff extensible one at a long substep). The first
+                    # projection of every substep takes the factor 2, which contracts every mode without reversing it
+                    # (see RodInfo).
+                    first_stretching_inv_mass_scale=2.0,
                     damping=options.damping,
                     angular_damping=options.angular_damping,
                     EPS=gs.EPS,
