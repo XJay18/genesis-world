@@ -253,10 +253,10 @@ class RodEntity(Entity):
         """
         Set the twist angle of the material frame of some edges about their tangent, in radians.
 
-        The rod twists at each vertex by the difference of the angles of its two edges (on top of the turn of the frames
-        the angles are measured from), taken within half a turn of its rest twist: a difference set past pi reads as the
-        twist the other way, 2 pi less. Half a turn per edge is far beyond the twist of any rope (628 rad/m at 5 mm
-        edges), so that only angles set with whole turns between neighbouring edges meet it.
+        The rod twists at each vertex by the difference of the angles of its two edges, on top of the turn of the frames
+        the angles are measured from, and that twist is taken within half a turn of its rest twist: a twist past it on
+        either side reads a whole turn off, so that a twist of 4 rad at a vertex reads -2.28 rad. Half a turn per edge
+        is far beyond the twist of any rope (628 rad/m at 5 mm edges).
 
         Parameters
         ----------
