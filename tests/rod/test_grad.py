@@ -19,6 +19,7 @@ pytestmark = [pytest.mark.precision("64")]
     [
         ("constrained", 1),
         ("damped", 1),
+        ("turned", 1),
         ("inextensible", 1),
         ("inextensible_stiff", 1),
         ("inextensible_near_cap", 1),
@@ -185,6 +186,10 @@ def test_initial_state_and_stiffness_grad_matches_fd(case, backend, two_pad_grip
     )
     if case == "damped":
         inputs["D"] = torch.tensor(1e4, dtype=gs.tc_float, device=gs.device)
+    if case == "turned":
+        # Frames turned by whole turns about their edges, which put the differences of the angles of neighbouring edges
+        # past half a turn while leaving the frames as they are
+        inputs["theta"] += 2.0 * np.pi * (torch.arange(n_verts - 1, device=gs.device) % 3)
     if case in ("contact", "contact_broadphase", "contact_stale"):
         inputs["vel"][:, 2] -= 0.5
     if case == "contact_rest":
@@ -1200,7 +1205,7 @@ def test_squeezed_neighbour_cover_grad_matches_fd(mode, backend, two_pad_gripper
     gripper.set_dofs_kp([1e4], lift_dof)
     gripper.set_dofs_kv([150.0], lift_dof)
 
-    rng = np.random.default_rng(0)
+    rng = np.random.default_rng(2)
     weights = torch.tensor(rng.standard_normal((7, 3)), dtype=gs.tc_float, device=gs.device)
     inputs = dict(
         vel=torch.tensor(0.01 * rng.standard_normal((7, 3)), dtype=gs.tc_float, device=gs.device),
@@ -1223,9 +1228,10 @@ def test_squeezed_neighbour_cover_grad_matches_fd(mode, backend, two_pad_gripper
     rollout(**inputs_ad).backward()
 
     # Directional derivatives along a random direction, each with the step and the tolerance (relative to the finite
-    # difference) its measured floor sets, which for 'vel' is the rounding noise of the loss over twice the step
-    rng = np.random.default_rng(1)
-    steps_and_tols = {"vel": (3e-5, 2e-8), "push": (1e-3, 1e-9)}
+    # difference) its measured floor sets. A contact of the rollout switches between three and ten steps away along
+    # each direction (under 3e-4 of the velocity and 1e-3 N of the push), which a finite difference crossing it misses.
+    rng = np.random.default_rng(2)
+    steps_and_tols = {"vel": (3e-5, 5e-9), "push": (1e-4, 2e-9)}
     for name, value in inputs.items():
         direction = torch.tensor(rng.standard_normal(value.shape), dtype=gs.tc_float, device=gs.device)
         eps, tol = steps_and_tols[name]

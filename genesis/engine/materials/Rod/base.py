@@ -60,7 +60,8 @@ class Base(Material["RodEntity"]):
         takes a substep four times shorter to keep the bending explicit. Default is 1e6.
     G : float, optional
         Twisting stiffness, the shear modulus of the rod, in Pa, about the twist the rod is built with: an open rod is
-        at rest untwisted, a loop at the twist its shape imposes on it, so that every rod starts at rest. Zero disables
+        at rest untwisted, a loop at the twist its shape imposes on it, so that every rod starts at rest. The twist at
+        each vertex counts within half a turn of its rest twist (see 'RodEntity.set_edges_theta'). Zero disables
         twisting. The twisting is integrated explicitly at any substep: its forces on the vertices stay stable while G
         |tw| < 2 m l^3 / (pi r^4 dt^2) about, with |tw| the twist of a hinge away from its rest twist in radians, m the
         mass of a vertex, l the length of its edges, r the radius of the rod and dt the substep, so that a twisted rod

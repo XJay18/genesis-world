@@ -158,8 +158,8 @@ class RodInfo(Data):
     edge_pairs_idx: qd.Tensor = field((int, 2), shape=(ROD_EDGE_PAIRS,), kind=DataKind.CONSTANT, labels=ROD_ALL_PAIRS)
     gravity: qd.Tensor = field((float, 3), shape=(ENVS,), kind=DataKind.INFO)
     substep_dt: qd.Tensor = field(float, shape=(), kind=DataKind.CONSTANT)
-    # The factor of the inverse masses 'w' in the denominator of the first projection of the stretching of a substep, 1
-    # or 2 (see RodData and 'func_gather_stretching'). At 2 it shrinks the steps of the edges by ((1 + g) w + a) /
+    # The factor of the inverse masses 'w' in the denominator of the first projection of the stretching of a substep (see
+    # RodData and 'func_gather_stretching'). At 2 it shrinks the steps of the edges by ((1 + g) w + a) /
     # (2 (1 + g) w + a), to half at zero compliance where each vertex averages the corrections of its two edges, and the
     # projection contracts every mode of the stretch along a rod without reversing it, whatever the masses
     first_stretching_inv_mass_scale: qd.Tensor = field(float, shape=(), kind=DataKind.CONSTANT)
@@ -565,12 +565,13 @@ class RodData(Data):
                     substep_dt=solver._substep_dt,
                     # A projection of the stretching moves each vertex by the full corrections of both its edges, which
                     # overshoots the mode of the stretch alternating along a rod and reverses it. An odd count of them
-                    # leaves that mode reversed at the end of a substep and the next substep amplifies it, past the
-                    # stability of the rods wherever the projections leave much of it (an inextensible rod, a stiff
-                    # extensible one at a long substep). The first projection of an odd count takes the factor 2, which
-                    # reverses no mode (see RodInfo), and leaves an even count of plain ones, so that no mode ends a
-                    # substep reversed.
-                    first_stretching_inv_mass_scale=2.0 if solver._n_pbd_iters % 2 == 1 else 1.0,
+                    # leaves that mode reversed at the end of a substep and an even count returns it as it was, a mode
+                    # that nothing damps either way, which the forces on the rod (a moving constrained vertex) grow
+                    # until an edge collapses. This is past the stability of the rods wherever the projections leave
+                    # much of the mode (an inextensible rod, a stiff extensible one at a long substep). The first
+                    # projection of every substep takes the factor 2, which contracts every mode without reversing it
+                    # (see RodInfo).
+                    first_stretching_inv_mass_scale=2.0,
                     damping=options.damping,
                     angular_damping=options.angular_damping,
                     EPS=gs.EPS,
@@ -1061,8 +1062,14 @@ def func_compute_rod_forces(rod_state: RodState, rod_info: RodInfo, rod_config: 
         rod_state.hinges.kb[i_h, i_b] = kb
         rod_state.hinges.twist[i_h, i_b] = twist
 
-        # Twisting, through the twist of the hinge away from its rest twist
-        twist_elastic = twist - rod_info.hinges.rest_twist[i_h]
+        # Twisting, through the twist of the hinge away from its rest twist, taken in [-pi, pi]. The reference twist is a
+        # signed angle in (-pi, pi], and the holonomy of the transported reference frames drifts it across +-pi on a rod
+        # kept moving, which would otherwise make the twist jump by 2 pi and load the hinge with a full turn. The wrap
+        # by the arctangent of its sine and cosine has a unit derivative, so that the gradient stays that of the twist,
+        # and applies past half a turn alone, which leaves every smaller twist exactly as it is.
+        twist_offset = twist - rod_info.hinges.rest_twist[i_h]
+        twist_wrapped = qd.atan2(qd.sin(twist_offset), qd.cos(twist_offset))
+        twist_elastic = qd.select(qd.abs(twist_offset) > math.pi, twist_wrapped, twist_offset)
         twisting_modulus = rod_state.rods.twisting_stiffness[i_r, i_b] * area * radius * radius / 2.0
         twisting_scale = twisting_modulus * twist_elastic / rest_length
         twisting_energy = 0.5 * twisting_modulus * twist_elastic * twist_elastic / rest_length
@@ -3389,7 +3396,8 @@ class RodSolver(GravityMixin, TimeBasedMixin, Solver):
     @gs.assert_built
     @mutates(StateChange.GEOMETRY)
     def set_edges_theta(self, theta, edges_idx=None, envs_idx=None):
-        """Set the twist angle of the material frame of some edges about their tangent, in radians."""
+        """Set the twist angle of the material frame of some edges about their tangent, in radians (see
+        'RodEntity.set_edges_theta' for the twist it sets)."""
         theta, edges_idx, envs_idx = self._sanitize_io_variables(
             theta, edges_idx, self.n_edges, "edges_idx", envs_idx, batched_idx=True
         )
